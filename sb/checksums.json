@@ -1,17 +1,17 @@
 {
   "schema_version": 1,
-  "source": "https://api.github.com/repos/SagerNet/sing-box/releases/tags/v1.14.8",
+  "source": "https://api.github.com/repos/SagerNet/sing-box/releases/tags/v1.14.9",
   "versions": {
-    "1.14.8": {
+    "1.14.9": {
       "linux-amd64": {
-        "url": "https://github.com/SagerNet/sing-box/releases/download/v1.14.8/sing-box-1.14.8-linux-amd64.tar.gz",
-        "sha256": "6e8f1df4be5a483351e55a2e6ab24e21b7a2c804d2d787a7899c7a969ee9f9b7",
-        "binary_sha256": "f2cee371635fc99156d6c86258d9edad03caa36091f62c96eef9817aa7aad48c"
+        "url": "https://github.com/SagerNet/sing-box/releases/download/v1.14.9/sing-box-1.14.9-linux-amd64.tar.gz",
+        "sha256": "24cadd90f6907ea0c5786a7dd61a3bfc1aa6b6fd0c4455fcf8737b57f6018f33",
+        "binary_sha256": "82b7f19e7e5b381d317d4396c1e5d7849ac123ba2719ca4feb9cf1a627befc0f"
       },
       "linux-arm64": {
-        "url": "https://github.com/SagerNet/sing-box/releases/download/v1.14.8/sing-box-1.14.8-linux-arm64.tar.gz",
-        "sha256": "26f6c5b2d0b5aa6d7397e55dfe594bdcd4cdb2a40e196bbe01c2acacd111fd70",
-        "binary_sha256": "32d94b9b72efc4b0427992f0f0f3ed8be5cecfb969edc07e6e1e2370f16362f2"
+        "url": "https://github.com/SagerNet/sing-box/releases/download/v1.14.9/sing-box-1.14.9-linux-arm64.tar.gz",
+        "sha256": "4b5430e10694163a03abe0781213a4e1d9120394c21b65edcd6337d1b3a0d505",
+        "binary_sha256": "6c197cce43fd8c7aeeb409576d5a507a1a943b17ef586abac07ba321237e4dec"
       }
     }
   }
