@@ -7,9 +7,19 @@ PIN=$(sed -n 's/^SB_CORE_VERSION="\(.*\)"$/\1/p' "$APP_DIR/core/common.sh")
 [[ -n "$PIN" ]] || { printf 'ERROR: SB_CORE_VERSION not found\n' >&2; exit 1; }
 # Any version distinct from PIN; the fixture fakes it, no real binary is needed.
 PREV_PIN="0.0.1"
-REAL_CORE="${SB_TEST_REAL_CORE:-/tmp/sb-core-${PIN}/sing-box}"
+# Real core binary and its official archive are resolved once, here, and every
+# test uses REAL_CORE / CORE_ARCHIVE.  Default location follows TMPDIR (the same
+# base sb_bump.sh stages into); the archive defaults to the binary's directory so
+# overriding SB_TEST_REAL_CORE alone keeps the pair together.
+SB_TEST_TMP_BASE="${TMPDIR:-/tmp}"
+REAL_CORE="${SB_TEST_REAL_CORE:-${SB_TEST_TMP_BASE%/}/sb-core-${PIN}/sing-box}"
+CORE_ARCHIVE="${SB_TEST_CORE_ARCHIVE:-$(dirname -- "$REAL_CORE")/sing-box.tar.gz}"
 [[ -x "$REAL_CORE" ]] || {
     printf 'ERROR: required real sing-box test binary not found: %s\n' "$REAL_CORE" >&2
+    exit 1
+}
+[[ -f "$CORE_ARCHIVE" ]] || {
+    printf 'ERROR: required sing-box test archive not found: %s\n' "$CORE_ARCHIVE" >&2
     exit 1
 }
 
@@ -82,7 +92,7 @@ new_env() {
     export SB_SKIP_PACKAGES=true
     export SB_SKIP_LISTENER_CHECK=false
     export SB_VALIDATE_FILES=true
-    export SB_CORE_ARCHIVE="/tmp/sb-core-${PIN}/sing-box.tar.gz"
+    export SB_CORE_ARCHIVE="$CORE_ARCHIVE"
     export SB_GETENT="$APP_DIR/tests/fixtures/mock-getent"
     unset SB_CA_BUNDLE
     SB_TEST_OUTPUT_FILE=$(mktemp)
@@ -1420,7 +1430,7 @@ test_root_installer_and_core_archive() {
     local root state_hash archive
     new_env
     root="$TEST_ROOT"
-    archive="/tmp/sb-core-${PIN}/sing-box.tar.gz"
+    archive="$CORE_ARCHIVE"
     "$APP_DIR/../file.sh" sb --source-dir "$APP_DIR" --endpoint node.example.com --yes >/dev/null
     assert "root installer creates manager command" test -L "$root/bin/sb"
     assert "root installer creates systemd unit" test -f "$root/systemd/sb-core.service"
@@ -1451,7 +1461,7 @@ test_core_upgrade_flow() {
     cp "$REAL_CORE" "$root/bin/sing-box"
     chmod 755 "$root/bin/sing-box"
     export SB_BIN="$root/bin/sing-box"
-    export SB_CORE_ARCHIVE="/tmp/sb-core-${PIN}/sing-box.tar.gz"
+    export SB_CORE_ARCHIVE="$CORE_ARCHIVE"
     init_env
     sb add SS --port 25001 --yes >/dev/null
     before=$(sha256sum "$SB_BIN" | awk '{print $1}')
@@ -2129,8 +2139,8 @@ test_mainpid_ownership_settle() {
 }
 
 test_real_uri_parsers_and_hysteria_tls() {
-    local hysteria="${SB_TEST_HYSTERIA_BIN:-/tmp/hysteria-v2.10.0-linux-amd64}"
-    local ssurl="${SB_TEST_SSURL_BIN:-/tmp/shadowsocks-rust-v1.24.0/ssurl}"
+    local hysteria="${SB_TEST_HYSTERIA_BIN:-${SB_TEST_TMP_BASE%/}/hysteria-v2.10.0-linux-amd64}"
+    local ssurl="${SB_TEST_SSURL_BIN:-${SB_TEST_TMP_BASE%/}/shadowsocks-rust-v1.24.0/ssurl}"
     local root ca_key ca_cert leaf_key leaf_csr leaf_cert ext password_file
     local port uri parsed mode cert key fingerprint pin spki
     assert "official Hysteria parser binary is available" test -x "$hysteria"

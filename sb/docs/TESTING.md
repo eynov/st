@@ -25,6 +25,16 @@ SB_TEST_SSURL_BIN=/path/to/shadowsocks-rust-v1.24.0/ssurl \
   sb/tests/run.sh
 ```
 
+真实核心二进制与官方归档在 `run.sh` 开头统一解析，测试函数只使用 `REAL_CORE` /
+`CORE_ARCHIVE`：
+
+- `SB_TEST_REAL_CORE`：默认 `${TMPDIR:-/tmp}/sb-core-<SB_CORE_VERSION>/sing-box`；
+- `SB_TEST_CORE_ARCHIVE`：默认与二进制同目录的 `sing-box.tar.gz`（官方
+  `sing-box-<ver>-linux-amd64.tar.gz` 原包）；
+- Hysteria / ssurl 未显式指定时同样以 `${TMPDIR:-/tmp}` 为基准。
+
+二者任一缺失即在测试开始前报错退出，不得在测试函数中再写固定 `/tmp` 路径。
+
 `sb/tests/run.sh` 当前注册 53 个测试函数。VLESS 三模式新增专项入口
 `test_vless_three_mode_contract`，覆盖 add/edit/enable/disable/delete、非法组合、旧 state
 兼容、backup/restore、state export/import、manager upgrade、URI、Mihomo，以及固定核心对
