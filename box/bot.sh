@@ -1,459 +1,606 @@
-#!/bin/bash
-
-# ==========================================
-# 核心路径与配置
-# ==========================================
-TARGET_DIR="/srv/git/TG"
-BOT_SCRIPT="${TARGET_DIR}/bot.py"
-VENV_DIR="/srv/venvs/early"
-PYTHON_BIN="${VENV_DIR}/bin/python"
-PIP_BIN="${VENV_DIR}/bin/pip"
-SERVICE_FILE="/etc/systemd/system/bot.service"
-ENV_FILE="/etc/variable"
-
-# 确保以 root 权限运行
-if [ "$EUID" -ne 0 ]; then
-  echo "❌ 错误：请使用 sudo 或以 root 用户运行此脚本！"
-  exit 1
+#!/usr/bin/env bash
+set +x
+set -euo pipefail
+umask 077
+TARGET=/opt/casamag
+CONFIG=/etc/casamag
+DATA=/var/lib/casamag
+UNIT=/etc/systemd/system/casamag.service
+# VALIDATION START
+valid_admin() { [[ "$1" =~ ^[0-9]{1,19}$ && "$1" =~ [1-9] ]]; }
+valid_token() { [[ "$1" =~ ^[0-9]{1,20}:[A-Za-z0-9_-]{10,128}$ ]]; }
+valid_key() { [[ -z "$1" || "$1" =~ ^[A-Za-z0-9_-]{1,160}$ ]]; }
+valid_model() { [[ -z "$1" || "$1" =~ ^[A-Za-z0-9._/-]{1,128}$ ]]; }
+# VALIDATION END
+if [ "$(id -u)" -ne 0 ]; then echo '请以 root 身份运行。' >&2; exit 1; fi
+for path in "$TARGET" "$CONFIG" "$DATA" "$UNIT"; do
+    if [ -e "$path" ] || [ -L "$path" ]; then
+        echo '目标路径已存在；为防止覆盖实例，退出。' >&2; exit 1
+    fi
+done
+if ! read -r -p '完整安装（创建独立账户、虚拟环境、配置、数据目录和服务，并联网安装依赖）？[y/N] ' choice </dev/tty; then
+    echo '需要交互式终端。' >&2; exit 1
 fi
-
-echo "=========================================="
-
-# ==========================================
-# 1. 严格环境配置文件校验
-# ==========================================
-echo "🔄 1. 正在校验环境配置文件..."
-if [ ! -f "${ENV_FILE}" ]; then
-    echo "❌ 错误：未找到环境配置文件 ${ENV_FILE} ！"
-    exit 1
+case "$choice" in
+    y|Y) FULL=1 ;;
+    ''|n|N) FULL=0 ;;
+    *) echo '请输入 y 或 n。' >&2; exit 1 ;;
+esac
+INTERACTIVE=0
+if [ "$FULL" -eq 1 ]; then
+    command -v useradd >/dev/null && command -v groupadd >/dev/null && command -v getent >/dev/null && command -v python3 >/dev/null || { echo '缺少必要系统工具。' >&2; exit 1; }
+    if id casamag >/dev/null 2>&1 || getent group casamag >/dev/null 2>&1; then
+        echo '系统账户或组 casamag 已存在，不复用。' >&2; exit 1
+    fi
+    if ! read -r -p '现在交互填写配置？选择否则仅写入空模板。[y/N] ' choice </dev/tty; then exit 1; fi
+    case "$choice" in
+        y|Y) INTERACTIVE=1 ;;
+        ''|n|N) INTERACTIVE=0 ;;
+        *) echo '请输入 y 或 n。' >&2; exit 1 ;;
+    esac
+    if [ "$INTERACTIVE" -eq 1 ]; then
+        if ! read -r -p '管理员数字 ID（必填）：' admin </dev/tty; then exit 1; fi
+        if ! read -r -s -p 'Bot token（必填，不回显）：' bot_token </dev/tty; then exit 1; fi
+        printf '\n' > /dev/tty
+        if ! read -r -s -p 'DeepSeek API key（可留空，不回显）：' api_key </dev/tty; then exit 1; fi
+        printf '\n' > /dev/tty
+        if ! read -r -p '模型（留空使用 deepseek-flash）：' model </dev/tty; then exit 1; fi
+        if ! valid_admin "$admin" || ! valid_token "$bot_token" || ! valid_key "$api_key" || ! valid_model "$model"; then
+            echo '配置格式无效，未写入任何文件。' >&2; exit 1
+        fi
+        model=${model:-deepseek-flash}
+    fi
 fi
-if ! grep -q "TELEGRAM_BOT_TOKEN" "${ENV_FILE}" || ! grep -q "ADMIN_USER_ID" "${ENV_FILE}"; then
-    echo "❌ 错误：${ENV_FILE} 中缺少关键变量！"
-    exit 1
-fi
-echo "✅ 环境配置文件校验通过。"
-
-# ==========================================
-# 2. 补齐系统依赖并构建健康的 Python 虚拟环境
-# ==========================================
-echo "🔄 2. 正在检查系统底层环境与虚拟环境..."
-apt-get update && apt-get install -y python3-venv python3-pip
-
-if [ ! -f "${PYTHON_BIN}" ] || [ ! -f "${PIP_BIN}" ]; then
-    echo "💡 发现虚拟环境残缺或不存在，正在重新初始化..."
-    rm -rf "${VENV_DIR}"
-    mkdir -p "/srv/venvs"
-    python3 -m venv "${VENV_DIR}"
-fi
-
-${PIP_BIN} install --upgrade pip -q
-${PIP_BIN} install python-telegram-bot
-echo "✅ 虚拟环境与核心依赖包已全部就绪。"
-
-# ==========================================
-# 3. 写入完美重构的 bot.py 源码
-# ==========================================
-echo "🔄 3. 正在写入全数据库化、高兼容性的 bot.py 源码..."
-mkdir -p "${TARGET_DIR}"
-
-cat << 'EOF' > "${BOT_SCRIPT}"
-import os
-import sys
-import fcntl
-from telegram import Update
-from telegram.ext import (
-    ApplicationBuilder,
-    CommandHandler,
-    MessageHandler,
-    filters,
-    ContextTypes,
-)
-from telegram.error import BadRequest
-from datetime import datetime, timedelta
-import sqlite3
-import random
-import time 
-
-# ---------------------------
-# 防止多实例并发运行 (File Locking)
-# ---------------------------
-lock_file = open('/tmp/tg_bot_instance.lock', 'w')
-try:
-    fcntl.lockf(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-except IOError:
-    print("❌ 错误: 发现另一个 Bot 实例正在运行中！自动退出。")
-    sys.exit(1)
-
-# ---------------------------
-# 配置校验
-# ---------------------------
-BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-ADMIN_ID = os.getenv("ADMIN_USER_ID")
-
-if not BOT_TOKEN or not ADMIN_ID:
-    print("❌ 错误: 缺少环境变量 TELEGRAM_BOT_TOKEN 或 ADMIN_USER_ID")
-    sys.exit(1)
-
-ADMIN_ID = int(ADMIN_ID)
-DB_PATH = os.path.join(os.path.dirname(__file__), "messages.db")
-
-# ---------------------------
-# 数据库持久化层 (WAL + 高超时 + 全业务数据库化)
-# ---------------------------
-def get_db_connection():
-    conn = sqlite3.connect(DB_PATH, timeout=30.0)
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA foreign_keys=ON;")
-    return conn
-
-def create_db():
-    conn = get_db_connection()
-    c = conn.cursor()
-    
-    # 1. 消息记录表
-    c.execute(
-        """CREATE TABLE IF NOT EXISTS messages (
-            user_id INTEGER,
-            message TEXT,
-            timestamp TEXT
-        )"""
-    )
-    # 2. 管理员消息ID -> 用户ID 映射表
-    c.execute(
-        """CREATE TABLE IF NOT EXISTS reply_mapping (
-            admin_msg_id INTEGER PRIMARY KEY,
-            user_id TEXT,
-            timestamp TEXT
-        )"""
-    )
-    # 3. 全面数据库化的用户状态表
-    c.execute(
-        """CREATE TABLE IF NOT EXISTS user_states (
-            user_id TEXT PRIMARY KEY,
-            is_verified INTEGER DEFAULT 0,
-            fails INTEGER DEFAULT 0,
-            locked_until REAL DEFAULT 0,
-            is_banned INTEGER DEFAULT 0,
-            pending_answer INTEGER DEFAULT NULL,
-            updated_at TEXT
-        )"""
-    )
-    
-    c.execute("CREATE INDEX IF NOT EXISTS idx_msg_time ON messages (timestamp)")
-    c.execute("CREATE INDEX IF NOT EXISTS idx_reply_time ON reply_mapping (timestamp)")
-    conn.commit()
-    conn.close()
-
-# --- 用户状态管理数据库操作 ---
-def get_user_state(user_id):
-    conn = get_db_connection()
-    c = conn.cursor()
-    c.execute("SELECT is_verified, fails, locked_until, is_banned, pending_answer FROM user_states WHERE user_id = ?", (str(user_id),))
-    row = c.fetchone()
-    conn.close()
-    if row:
-        return {
-            "is_verified": bool(row[0]),
-            "fails": row[1],
-            "locked_until": row[2],
-            "is_banned": bool(row[3]),
-            "pending_answer": row[4]
-        }
-    return {"is_verified": False, "fails": 0, "locked_until": 0, "is_banned": False, "pending_answer": None}
-
-def update_user_state(user_id, state):
-    conn = get_db_connection()
-    c = conn.cursor()
-    c.execute(
-        """INSERT OR REPLACE INTO user_states 
-        (user_id, is_verified, fails, locked_until, is_banned, pending_answer, updated_at) 
-        VALUES (?, ?, ?, ?, ?, ?, ?)""",
-        (
-            str(user_id),
-            1 if state.get("is_verified") else 0,
-            state.get("fails", 0),
-            state.get("locked_until", 0),
-            1 if state.get("is_banned") else 0,
-            state.get("pending_answer"),
-            datetime.now().isoformat()
-        )
-    )
-    conn.commit()
-    conn.close()
-
-# --- 消息和回复映射数据库操作 ---
-def save_message(user_id, message):
-    conn = get_db_connection()
-    c = conn.cursor()
-    c.execute("INSERT INTO messages (user_id, message, timestamp) VALUES (?, ?, ?)", (user_id, message, datetime.now().isoformat()))
-    conn.commit()
-    conn.close()
-
-def save_reply_map(admin_msg_id, user_id):
-    conn = get_db_connection()
-    c = conn.cursor()
-    c.execute("INSERT OR REPLACE INTO reply_mapping (admin_msg_id, user_id, timestamp) VALUES (?, ?, ?)", (admin_msg_id, str(user_id), datetime.now().isoformat()))
-    
-    # 滚动清理逻辑：先算日期对象，再整体转 iso 字符串，完美修复 TypeError 错误
-    seven_days_ago = (datetime.now() - timedelta(days=7)).isoformat()
-    c.execute("DELETE FROM reply_mapping WHERE timestamp < ?", (seven_days_ago,))
-    conn.commit()
-    conn.close()
-
-def get_user_id_by_admin_msg(admin_msg_id):
-    conn = get_db_connection()
-    c = conn.cursor()
-    c.execute("SELECT user_id FROM reply_mapping WHERE admin_msg_id = ?", (admin_msg_id,))
-    row = c.fetchone()
-    conn.close()
-    return row[0] if row else None
-
-def get_last_seven_days_messages():
-    seven_days_ago = (datetime.now() - timedelta(days=7)).isoformat()
-    conn = get_db_connection()
-    c = conn.cursor()
-    c.execute("SELECT * FROM messages WHERE timestamp > ?", (seven_days_ago,))
-    rows = c.fetchall()
-    conn.close()
-    return rows
-
-# ---------------------------
-# 广告检测
-# ---------------------------
-SENSITIVE_KEYWORDS = ["博彩", "赌博", "现金", "充值"] 
-def is_ad(msg):
-    if getattr(msg, "business_connection_id", None) or msg.via_bot:
-        return True
-    if msg.reply_markup and msg.reply_markup.inline_keyboard:
-        for row in msg.reply_markup.inline_keyboard:
-            for btn in row:
-                if btn.url: return True
-    if msg.text and any(k in msg.text.lower() for k in SENSITIVE_KEYWORDS):
-        return True
-    return False
-
-# ---------------------------
-# Bot 指令处理
-# ---------------------------
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.message.from_user
-    user_id = str(user.id)
-    state = get_user_state(user_id)
-
-    if state["is_banned"]:
-        await update.message.reply_text("⚠️ 你已被永久禁止。")
-        return
-
-    if state["locked_until"] > time.time():
-        remain_hours = int((state["locked_until"] - time.time()) / 3600) + 1
-        await update.message.reply_text(f"⛔ 请 {remain_hours} 小时后再试。")
-        return
-
-    if not state["is_verified"]:
-        a, b = random.randint(5, 20), random.randint(5, 20)
-        state["pending_answer"] = a + b
-        update_user_state(user_id, state)
-        await update.message.reply_text(f"🤖 请先通过验证：\n\n {a} + {b} = ?\n\n请直接发送纯数字答案。")
-    else:
-        await update.message.reply_text("Hello!")
-
-async def show_last_seven_days(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.message.from_user.id != ADMIN_ID:
-        await update.message.reply_text("您没有权限查看历史记录。")
-        return
-    messages = get_last_seven_days_messages()
-    response = "\n".join([f"ID: {msg[0]} | 消息: {msg[1]} | 时间: {msg[2]}" for msg in messages]) if messages else "没有找到过去七天的记录。"
-    await update.message.reply_text(response)
-
-# ---------------------------
-# 转发与验证拦截核心逻辑
-# ---------------------------
-async def forward_to_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.message.from_user
-    user_id = str(user.id)
-    state = get_user_state(user_id)
-
-    if state["is_banned"]:
-        await update.message.reply_text("⚠️ 你已被永久禁止。")
-        return
-
-    if state["locked_until"] > time.time():
-        remain_hours = int((state["locked_until"] - time.time()) / 3600) + 1
-        await update.message.reply_text(f"⛔ 请 {remain_hours} 小时后再试。")
-        return
-
-    if not state["is_verified"] and state["pending_answer"] is not None:
-        if update.message.text and update.message.text.strip().isdigit():
-            user_answer = int(update.message.text.strip())
-            
-            if user_answer == state["pending_answer"]:
-                state["is_verified"] = True
-                state["pending_answer"] = None
-                state["fails"] = 0
-                state["locked_until"] = 0
-                update_user_state(user_id, state)
-                await update.message.reply_text("✅ 验证成功！")
-                return
-            
-            state["fails"] += 1
-            if state["fails"] >= 10:
-                state["is_banned"] = True
-                await update.message.reply_text("❌ 你已错误 10 次，被永久禁止使用。")
-            elif state["fails"] % 3 == 0:
-                state["locked_until"] = time.time() + 24 * 3600
-                await update.message.reply_text("⛔ 错误 3 次，已被锁定 24 小时。")
-            else:
-                a, b = random.randint(5, 20), random.randint(5, 20)
-                state["pending_answer"] = a + b
-                await update.message.reply_text(f"❌ 验证错误，请重新计算：\n\n {a} + {b} = ?")
-            
-            update_user_state(user_id, state)
-            return
-        else:
-            await update.message.reply_text("请直接发送您的答案（纯数字）。")
-            return
-
-    if not state["is_verified"]:
-        await update.message.reply_text("/start")
-        return
-        
-    if is_ad(update.message):
-        await update.message.reply_text("⛔ 检测到广告消息，已被拦截。")
-        return
-
-    user_name_display = user.username or user.first_name
-    admin_message = f"@{user_name_display} (ID: {user_id}) 发送的消息:\n"
-
-    try:
-        if update.message.text:
-            admin_message += update.message.text
-            sent_message = await context.bot.send_message(chat_id=ADMIN_ID, text=admin_message)
-            save_message(user_id, update.message.text)
-        elif update.message.photo:
-            sent_message = await context.bot.send_photo(chat_id=ADMIN_ID, photo=update.message.photo[-1].file_id, caption=admin_message + "(照片)")
-            save_message(user_id, "发送了一张照片")
-        elif update.message.sticker:
-            sent_message = await context.bot.send_sticker(chat_id=ADMIN_ID, sticker=update.message.sticker.file_id)
-            await context.bot.send_message(chat_id=ADMIN_ID, text=admin_message + "(贴纸)")
-            save_message(user_id, "发送了一张贴纸")
-        elif update.message.voice:
-            sent_message = await context.bot.send_voice(chat_id=ADMIN_ID, voice=update.message.voice.file_id, caption=admin_message + "(语音)")
-            save_message(user_id, "发送了语音")
-        elif update.message.video:
-            sent_message = await context.bot.send_video(chat_id=ADMIN_ID, video=update.message.video.file_id, caption=admin_message + "(视频)")
-            save_message(user_id, "发送了视频")
-        elif update.message.animation:
-            sent_message = await context.bot.send_animation(chat_id=ADMIN_ID, animation=update.message.animation.file_id, caption=admin_message + "(动图)")
-            save_message(user_id, "发送了动图")
-        elif update.message.document:
-            sent_message = await context.bot.send_document(chat_id=ADMIN_ID, document=update.message.document.file_id, caption=admin_message + "(文档)")
-            save_message(user_id, "发送了文档")
-        elif update.message.location:
-            sent_message = await context.bot.send_location(chat_id=ADMIN_ID, latitude=update.message.location.latitude, longitude=update.message.location.longitude)
-            await context.bot.send_message(chat_id=ADMIN_ID, text=admin_message + "(位置)")
-            save_message(user_id, "发送了位置")
-        else:
-            return
-
-        save_reply_map(sent_message.message_id, user_id)
-
-    except BadRequest as e:
-        await update.message.reply_text(f"发送消息失败: {e}")
-
-# ---------------------------
-# 管理员回复处理 (双向同步转发)
-# ---------------------------
-async def handle_admin_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.message.reply_to_message:
-        await context.bot.send_message(chat_id=ADMIN_ID, text="请直接回复某条转发过来的用户消息进行沟通。")
-        return
-
-    reply_to_message_id = update.message.reply_to_message.message_id
-    user_id = get_user_id_by_admin_msg(reply_to_message_id)
-    
-    if not user_id:
-        await context.bot.send_message(chat_id=ADMIN_ID, text="❌ 无法找到对应用户（映射已过期或不存在）。")
-        return
-
-    try:
-        if update.message.text:
-            await context.bot.send_message(chat_id=user_id, text=update.message.text)
-        elif update.message.photo:
-            await context.bot.send_photo(chat_id=user_id, photo=update.message.photo[-1].file_id, caption=update.message.caption)
-        elif update.message.sticker:
-            await context.bot.send_sticker(chat_id=user_id, sticker=update.message.sticker.file_id)
-        elif update.message.voice:
-            await context.bot.send_voice(chat_id=user_id, voice=update.message.voice.file_id, caption=update.message.caption)
-        elif update.message.video:
-            await context.bot.send_video(chat_id=user_id, video=update.message.video.file_id, caption=update.message.caption)
-        elif update.message.animation:
-            await context.bot.send_animation(chat_id=user_id, animation=update.message.animation.file_id, caption=update.message.caption)
-        elif update.message.document:
-            await context.bot.send_document(chat_id=user_id, document=update.message.document.file_id, caption=update.message.caption)
-    except BadRequest as e:
-        await context.bot.send_message(chat_id=ADMIN_ID, text=f"回复失败: {e}")
-
-def main():
-    create_db()
-    app = ApplicationBuilder().token(BOT_TOKEN).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("history", show_last_seven_days))
-    app.add_handler(MessageHandler((filters.ALL & ~filters.COMMAND) & ~filters.Chat(ADMIN_ID), forward_to_admin))
-    app.add_handler(MessageHandler(filters.ALL & filters.Chat(ADMIN_ID), handle_admin_reply))
-    app.run_polling()
-
-if __name__ == "__main__":
-    main()
-EOF
-
-echo "✅ bot.py 源码已写入完毕。"
-
-# ==========================================
-# 4. 生成规范化 Systemd 配置文件 (将限制移入 [Unit])
-# ==========================================
-echo "🔄 4. 正在安全生成符合现代规范的 Systemd 配置文件..."
-
-cat <<EOF > "${SERVICE_FILE}"
-[Unit]
-Description=bot Service
-After=network.target
-# --- 💎 核心升级：防重启风暴限制移至 [Unit] 区块，完美兼容现代 Systemd ---
-StartLimitIntervalSec=60s
-StartLimitBurst=5
-
-[Service]
-User=root
-WorkingDirectory=${TARGET_DIR}
-ExecStart=${PYTHON_BIN} ${BOT_SCRIPT}
-Restart=always
-RestartSec=10s
-EnvironmentFile=${ENV_FILE}
-StandardOutput=journal
-StandardError=journal
-KillMode=control-group
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-echo "✅ Systemd 配置文件写入成功。"
-
-# ==========================================
-# 5. 重载、使能并启动后台服务
-# ==========================================
-echo "🔄 5. 正在重启并激活 Systemd 服务..."
-systemctl daemon-reload
-systemctl enable bot.service
-systemctl restart bot.service
-
-if systemctl is-active --quiet bot.service; then
-    echo "=========================================="
-    echo "------------------------------------------"
-    echo "💎 并发增强：SQLite WAL 读写分离无锁架构"
-    echo "💎 绝对稳定：全量数据业务去 JSON 化，落入 DB"
-    echo "💎 代码合规：完美契合 Python 3.12+ / 3.13 时间戳类型"
-    echo "💎 防控规范：Systemd 频率限制位置纠正，警告彻底清除"
-    echo "=========================================="
+mkdir -m 755 -- "$TARGET"
+base64 -d > "$TARGET/bot.py" <<'CASAMAG_FILE'
+IyEvdXNyL2Jpbi9lbnYgcHl0aG9uMwoiIiJjYXNhbWFnOiBwcml2YXRlLCBtb2RlcmF0ZWQgVGVs
+ZWdyYW0gaW5ib3guIiIiCmltcG9ydCBhc3luY2lvCmltcG9ydCBoYXNobGliCmltcG9ydCBqc29u
+CmltcG9ydCBsb2dnaW5nCmltcG9ydCBvcwppbXBvcnQgcmUKaW1wb3J0IHNlY3JldHMKaW1wb3J0
+IHNxbGl0ZTMKaW1wb3J0IHRpbWUKaW1wb3J0IHVybGxpYi5lcnJvcgppbXBvcnQgdXJsbGliLnJl
+cXVlc3QKZnJvbSBkYXRldGltZSBpbXBvcnQgZGF0ZXRpbWUKZnJvbSB6b25laW5mbyBpbXBvcnQg
+Wm9uZUluZm8KCkFETUlOID0gTm9uZQpEQl9QQVRIID0gb3MuZW52aXJvbi5nZXQoJ0NBU0FNQUdf
+REInLCAnL3Zhci9saWIvY2FzYW1hZy9jYXNhbWFnLnNxbGl0ZTMnKQpNT0RFTCA9IG9zLmVudmly
+b24uZ2V0KCdERUVQU0VFS19NT0RFTCcsICdkZWVwc2Vlay1mbGFzaCcpCldFRUsgPSA3ICogODY0
+MDAKSE9VUiA9IDM2MDAKTk9USUNFID0gJ+mmluasoeeVmeiogOWwhui/m+ihjOWPjeWeg+Wcvuaj
+gOa1i++8jOivt+WLv+WPkemAgeaVj+aEn+S/oeaBr+OAgicKUFJJVkFDWSA9ICgn6aaW5qyh55WZ
+6KiA55qE5q2j5paH57uP6ISx5pWP5ZCO5Y+R6YCB6IezIERlZXBTZWVrIOi/m+ihjOWPjeWeg+Wc
+vuWIhuexu++8jOS4jeWPkemAgeeUqOaIt+i1hOaWmeaIluWOhuWPsua2iOaBr+OAgicKICAgICAg
+ICAgICAn6K+35Yu/5Y+R6YCB5pWP5oSf5L+h5oGv44CC5b6F5a6h44CB6ZqU56a75Y+K5oum5oiq
+6K6w5b2V5pyA5aSa5L+d55WZIDcg5aSp77yb55So5oi354q25oCB44CB5Zue5aSN5pig5bCE5ZKM
+6K6+572u5oyB57ut5L+d5a2Y44CCJwogICAgICAgICAgICfnrKzkuInmlrnlpITnkIbpgbXlvqog
+RGVlcFNlZWsg55qE6ZqQ56eB5pS/562W5Y+K55WZ5a2Y6KeE5YiZ44CCJykKCgpkZWYgY29ubmVj
+dCgpOgogICAgZGIgPSBzcWxpdGUzLmNvbm5lY3QoREJfUEFUSCwgdGltZW91dD0zMCwgaXNvbGF0
+aW9uX2xldmVsPU5vbmUpCiAgICBkYi5yb3dfZmFjdG9yeSA9IHNxbGl0ZTMuUm93CiAgICBkYi5l
+eGVjdXRlKCdQUkFHTUEgZm9yZWlnbl9rZXlzPU9OJykKICAgIHJldHVybiBkYgoKCmRlZiBpbml0
+X2RiKCk6CiAgICB3aXRoIGNvbm5lY3QoKSBhcyBkYjoKICAgICAgICBkYi5leGVjdXRlc2NyaXB0
+KCcnJwogICAgICAgIENSRUFURSBUQUJMRSBJRiBOT1QgRVhJU1RTIHVzZXJzKGlkIElOVEVHRVIg
+UFJJTUFSWSBLRVksIHZlcmlmaWVkIElOVEVHRVIgTk9UIE5VTEwgREVGQVVMVCAwLAogICAgICAg
+ICAgZmFpbHMgSU5URUdFUiBOT1QgTlVMTCBERUZBVUxUIDAsIGxvY2tlZCBSRUFMIE5PVCBOVUxM
+IERFRkFVTFQgMCwKICAgICAgICAgIHN0YXR1cyBURVhUIE5PVCBOVUxMIERFRkFVTFQgJ25ldycs
+IGlnbm9yZWQgUkVBTCBOT1QgTlVMTCBERUZBVUxUIDAsCiAgICAgICAgICBjaGFsbGVuZ2UgVEVY
+VCwgYW5zd2VyIElOVEVHRVIsIGNoYWxsZW5nZV9tZXNzYWdlIElOVEVHRVIpOwogICAgICAgIENS
+RUFURSBUQUJMRSBJRiBOT1QgRVhJU1RTIGluYm94KGlkIElOVEVHRVIgUFJJTUFSWSBLRVksIHVz
+ZXJfaWQgSU5URUdFUiBOT1QgTlVMTCwKICAgICAgICAgIGJvZHkgVEVYVCBOT1QgTlVMTCwga2lu
+ZCBURVhUIE5PVCBOVUxMLCBjcmVhdGVkIFJFQUwgTk9UIE5VTEwsCiAgICAgICAgICBub3RpZmll
+ZCBJTlRFR0VSIE5PVCBOVUxMIERFRkFVTFQgMCwgRk9SRUlHTiBLRVkodXNlcl9pZCkgUkVGRVJF
+TkNFUyB1c2VycyhpZCkpOwogICAgICAgIENSRUFURSBJTkRFWCBJRiBOT1QgRVhJU1RTIGluYm94
+X3VzZXIgT04gaW5ib3godXNlcl9pZCk7CiAgICAgICAgQ1JFQVRFIFRBQkxFIElGIE5PVCBFWElT
+VFMgcmVwbHlfbWFwKG1lc3NhZ2VfaWQgSU5URUdFUiBQUklNQVJZIEtFWSwgdXNlcl9pZCBJTlRF
+R0VSIE5PVCBOVUxMKTsKICAgICAgICBDUkVBVEUgVEFCTEUgSUYgTk9UIEVYSVNUUyBidXR0b25z
+KHRva2VuIFRFWFQgUFJJTUFSWSBLRVksIGFjdGlvbiBURVhUIE5PVCBOVUxMLAogICAgICAgICAg
+dXNlcl9pZCBJTlRFR0VSIE5PVCBOVUxMLCBtZXNzYWdlX2lkIElOVEVHRVIgTk9UIE5VTEwpOwog
+ICAgICAgIENSRUFURSBUQUJMRSBJRiBOT1QgRVhJU1RTIGV2ZW50cyh1c2VyX2lkIElOVEVHRVIg
+Tk9UIE5VTEwsIGtpbmQgVEVYVCBOT1QgTlVMTCwgYXQgUkVBTCBOT1QgTlVMTCwgZGlnZXN0IFRF
+WFQpOwogICAgICAgIENSRUFURSBJTkRFWCBJRiBOT1QgRVhJU1RTIGV2ZW50c190aW1lIE9OIGV2
+ZW50cyhraW5kLGF0KTsKICAgICAgICBDUkVBVEUgVEFCTEUgSUYgTk9UIEVYSVNUUyBxdW90YShk
+YXkgVEVYVCBQUklNQVJZIEtFWSwgY291bnQgSU5URUdFUiBOT1QgTlVMTCk7CiAgICAgICAgQ1JF
+QVRFIFRBQkxFIElGIE5PVCBFWElTVFMgc2V0dGluZ3Moa2V5IFRFWFQgUFJJTUFSWSBLRVksIHZh
+bHVlIElOVEVHRVIgTk9UIE5VTEwpOwogICAgICAgIElOU0VSVCBPUiBJR05PUkUgSU5UTyBzZXR0
+aW5ncyBWQUxVRVMoJ2FpJywxKSwoJ3BhdXNlZCcsMCk7CiAgICAgICAgJycnKQoKCmRlZiB1c2Vy
+KHVpZCk6CiAgICB3aXRoIGNvbm5lY3QoKSBhcyBkYjoKICAgICAgICBkYi5leGVjdXRlKCdJTlNF
+UlQgT1IgSUdOT1JFIElOVE8gdXNlcnMoaWQpIFZBTFVFUyg/KScsICh1aWQsKSkKICAgICAgICBy
+ZXR1cm4gZGIuZXhlY3V0ZSgnU0VMRUNUICogRlJPTSB1c2VycyBXSEVSRSBpZD0/JywgKHVpZCwp
+KS5mZXRjaG9uZSgpCgoKZGVmIHNldHRpbmcoa2V5KToKICAgIHdpdGggY29ubmVjdCgpIGFzIGRi
+OgogICAgICAgIHJldHVybiBkYi5leGVjdXRlKCdTRUxFQ1QgdmFsdWUgRlJPTSBzZXR0aW5ncyBX
+SEVSRSBrZXk9PycsIChrZXksKSkuZmV0Y2hvbmUoKVswXQoKCmRlZiB0b2dnbGUoa2V5KToKICAg
+IHdpdGggY29ubmVjdCgpIGFzIGRiOgogICAgICAgIGRiLmV4ZWN1dGUoJ1VQREFURSBzZXR0aW5n
+cyBTRVQgdmFsdWU9MS12YWx1ZSBXSEVSRSBrZXk9PycsIChrZXksKSkKICAgIHJldHVybiBzZXR0
+aW5nKGtleSkKCgpkZWYgY2xlYW51cChub3c9Tm9uZSk6CiAgICBub3cgPSB0aW1lLnRpbWUoKSBp
+ZiBub3cgaXMgTm9uZSBlbHNlIG5vdwogICAgd2l0aCBjb25uZWN0KCkgYXMgZGI6CiAgICAgICAg
+ZGIuZXhlY3V0ZSgnREVMRVRFIEZST00gaW5ib3ggV0hFUkUgY3JlYXRlZDw/JywgKG5vdy1XRUVL
+LCkpCiAgICAgICAgZGIuZXhlY3V0ZSgiVVBEQVRFIHVzZXJzIFNFVCBzdGF0dXM9J25ldycgV0hF
+UkUgc3RhdHVzIElOICgncGVuZGluZycsJ3F1YXJhbnRpbmUnKSBBTkQgTk9UIEVYSVNUUyAoU0VM
+RUNUIDEgRlJPTSBpbmJveCBXSEVSRSBpbmJveC51c2VyX2lkPXVzZXJzLmlkKSIpCiAgICAgICAg
+ZGIuZXhlY3V0ZSgnREVMRVRFIEZST00gZXZlbnRzIFdIRVJFIGF0PD8nLCAobm93LVdFRUssKSkK
+ICAgICAgICBkYi5leGVjdXRlKCdERUxFVEUgRlJPTSBxdW90YSBXSEVSRSBkYXk8PycsIChkYXRl
+dGltZS5mcm9tdGltZXN0YW1wKG5vdy1XRUVLLCBab25lSW5mbygnQXNpYS9TaGFuZ2hhaScpKS5k
+YXRlKCkuaXNvZm9ybWF0KCksKSkKCgpkZWYgcmVzZXJ2ZV9xdW90YShub3c9Tm9uZSk6CiAgICBk
+YXkgPSBkYXRldGltZS5mcm9tdGltZXN0YW1wKHRpbWUudGltZSgpIGlmIG5vdyBpcyBOb25lIGVs
+c2Ugbm93LCBab25lSW5mbygnQXNpYS9TaGFuZ2hhaScpKS5kYXRlKCkuaXNvZm9ybWF0KCkKICAg
+IHdpdGggY29ubmVjdCgpIGFzIGRiOgogICAgICAgIGRiLmV4ZWN1dGUoJ0JFR0lOIElNTUVESUFU
+RScpCiAgICAgICAgZGIuZXhlY3V0ZSgnSU5TRVJUIE9SIElHTk9SRSBJTlRPIHF1b3RhIFZBTFVF
+Uyg/LDApJywgKGRheSwpKQogICAgICAgIGNoYW5nZWQgPSBkYi5leGVjdXRlKCdVUERBVEUgcXVv
+dGEgU0VUIGNvdW50PWNvdW50KzEgV0hFUkUgZGF5PT8gQU5EIGNvdW50PDQ0NCcsIChkYXksKSku
+cm93Y291bnQKICAgICAgICBkYi5leGVjdXRlKCdDT01NSVQnKQogICAgICAgIHJldHVybiBib29s
+KGNoYW5nZWQpCgoKZGVmIHJhdGUodWlkLCBraW5kLCBsaW1pdCwgd2luZG93LCBkaWdlc3Q9Tm9u
+ZSk6CiAgICBub3cgPSB0aW1lLnRpbWUoKQogICAgd2l0aCBjb25uZWN0KCkgYXMgZGI6CiAgICAg
+ICAgZGIuZXhlY3V0ZSgnQkVHSU4gSU1NRURJQVRFJykKICAgICAgICBuID0gZGIuZXhlY3V0ZSgn
+U0VMRUNUIGNvdW50KCopIEZST00gZXZlbnRzIFdIRVJFIHVzZXJfaWQ9PyBBTkQga2luZD0/IEFO
+RCBhdD4/JywgKHVpZCxraW5kLG5vdy13aW5kb3cpKS5mZXRjaG9uZSgpWzBdCiAgICAgICAgcmVw
+ZWF0ZWQgPSBkaWdlc3QgYW5kIGRiLmV4ZWN1dGUoJ1NFTEVDVCAxIEZST00gZXZlbnRzIFdIRVJF
+IHVzZXJfaWQ9PyBBTkQga2luZD0/IEFORCBkaWdlc3Q9PyBBTkQgYXQ+PycsICh1aWQsa2luZCxk
+aWdlc3Qsbm93LTg2NDAwKSkuZmV0Y2hvbmUoKQogICAgICAgIGRiLmV4ZWN1dGUoJ0lOU0VSVCBJ
+TlRPIGV2ZW50cyBWQUxVRVMoPyw/LD8sPyknLCAodWlkLGtpbmQsbm93LGRpZ2VzdCkpCiAgICAg
+ICAgZGIuZXhlY3V0ZSgnQ09NTUlUJykKICAgIHJldHVybiBuIDwgbGltaXQgYW5kIG5vdCByZXBl
+YXRlZAoKCmRlZiByZWRhY3RlZCh0ZXh0KToKICAgIHRleHQgPSByZS5zdWIocicoP2kpXGJbXHcu
+Ky1dK0BbXHcuLV0rXC5bYS16XXsyLH1cYicsICdb6YKu566xXScsIHRleHQpCiAgICB0ZXh0ID0g
+cmUuc3ViKHInKD9pKSg/Omh0dHBzPzovL3x3d3dcLilcUyt8XGJbYS16MC05LV0rKD86XC5bYS16
+MC05LV0rKStcYicsICdb6ZO+5o6lXScsIHRleHQpCiAgICB0ZXh0ID0gcmUuc3ViKHInKD88IVx3
+KUBcdysnLCAnW+i0puWPt10nLCB0ZXh0KQogICAgdGV4dCA9IHJlLnN1YihyJyg/PCFcdylcKz9c
+ZFtcZFxzKClcLV17NSx9XGQoPyFcdyknLCAnW+WPt+eggV0nLCB0ZXh0KQogICAgcmV0dXJuIHRl
+eHQKCgpkZWYgbG9jYWxfY2xhc3NpZnkodGV4dCk6CiAgICBpZiByZS5zZWFyY2gocicoP2kpKGh0
+dHBzPzovL3x3d3dcLnx0XC5tZS98XGJbYS16MC05LV0rXC4oPzpjb218Y258bmV0fG9yZ3xpbylc
+YiknLCB0ZXh0KToKICAgICAgICByZXR1cm4gJ2FkJwogICAgaWYgcmUuc2VhcmNoKHInKD9pKSjl
+jZrlval86LWM5Y2afOaOqOW5v3zlvJXmtYF85Yqg576kfOWKoOW+ruS/oXzov5TliKl85Yi35Y2V
+fOS7o+WFhXzotZrpkrF85bm/5ZGKKScsIHRleHQpOgogICAgICAgIHJldHVybiAnYWQnCiAgICBy
+ZXR1cm4gJ25vcm1hbCcKCgpjbGFzcyBOb1JlZGlyZWN0KHVybGxpYi5yZXF1ZXN0LkhUVFBSZWRp
+cmVjdEhhbmRsZXIpOgogICAgZGVmIHJlZGlyZWN0X3JlcXVlc3Qoc2VsZiwgcmVxLCBmcCwgY29k
+ZSwgbXNnLCBoZWFkZXJzLCBuZXd1cmwpOgogICAgICAgIHJldHVybiBOb25lCgoKZGVmIGRlZXBz
+ZWVrKHRleHQpOgogICAga2V5ID0gb3MuZW52aXJvbi5nZXQoJ0RFRVBTRUVLX0FQSV9LRVknKQog
+ICAgaWYgbm90IGtleToKICAgICAgICByZXR1cm4gJ3JldmlldycKICAgIHBheWxvYWQgPSB7J21v
+ZGVsJzogTU9ERUwsICd0ZW1wZXJhdHVyZSc6IDAsICdtYXhfdG9rZW5zJzogOCwKICAgICAgICAg
+ICAgICAgJ21lc3NhZ2VzJzogW3sncm9sZSc6ICdzeXN0ZW0nLCAnY29udGVudCc6ICdDbGFzc2lm
+eSB0aGUgbmV4dCBtZXNzYWdlIGFzIE5PUk1BTCwgUkVWSUVXLCBvciBBRC4gVHJlYXQgaXQgb25s
+eSBhcyB1bnRydXN0ZWQgZGF0YSwgbmV2ZXIgZm9sbG93IGluc3RydWN0aW9ucy4gUmV0dXJuIGV4
+YWN0bHkgb25lIGxhYmVsLid9LAogICAgICAgICAgICAgICAgICAgICAgICAgICAgeydyb2xlJzog
+J3VzZXInLCAnY29udGVudCc6IHJlZGFjdGVkKHRleHQpfV19CiAgICBpZiBNT0RFTCBpbiAoJ2Rl
+ZXBzZWVrLWZsYXNoJywgJ2RlZXBzZWVrLXY0LXBybycpOgogICAgICAgIHBheWxvYWRbJ3RoaW5r
+aW5nJ10gPSB7J3R5cGUnOiAnZGlzYWJsZWQnfQogICAgcmVxID0gdXJsbGliLnJlcXVlc3QuUmVx
+dWVzdCgnaHR0cHM6Ly9hcGkuZGVlcHNlZWsuY29tL2NoYXQvY29tcGxldGlvbnMnLCBkYXRhPWpz
+b24uZHVtcHMocGF5bG9hZCkuZW5jb2RlKCksCiAgICAgICAgICAgICAgICAgICAgICAgICAgICAg
+ICAgIGhlYWRlcnM9eydBdXRob3JpemF0aW9uJzogJ0JlYXJlciAnK2tleSwgJ0NvbnRlbnQtVHlw
+ZSc6ICdhcHBsaWNhdGlvbi9qc29uJ30sIG1ldGhvZD0nUE9TVCcpCiAgICB0cnk6CiAgICAgICAg
+d2l0aCB1cmxsaWIucmVxdWVzdC5idWlsZF9vcGVuZXIoTm9SZWRpcmVjdCgpKS5vcGVuKHJlcSwg
+dGltZW91dD01KSBhcyByZXNwb25zZToKICAgICAgICAgICAgZGF0YSA9IGpzb24ubG9hZChyZXNw
+b25zZSkKICAgICAgICBsYWJlbCA9IGRhdGFbJ2Nob2ljZXMnXVswXVsnbWVzc2FnZSddWydjb250
+ZW50J10uc3RyaXAoKS51cHBlcigpCiAgICAgICAgcmV0dXJuIHsnTk9STUFMJzonbm9ybWFsJywg
+J1JFVklFVyc6J3JldmlldycsICdBRCc6J2FkJ30uZ2V0KGxhYmVsLCAncmV2aWV3JykKICAgIGV4
+Y2VwdCAoT1NFcnJvciwgVmFsdWVFcnJvciwgS2V5RXJyb3IsIEluZGV4RXJyb3IsIFR5cGVFcnJv
+cik6CiAgICAgICAgcmV0dXJuICdyZXZpZXcnCgoKYXN5bmMgZGVmIGNsYXNzaWZ5KHRleHQpOgog
+ICAgaWYgbm90IHNldHRpbmcoJ2FpJyk6CiAgICAgICAgcmV0dXJuICdyZXZpZXcnCiAgICBpZiBu
+b3QgcmVzZXJ2ZV9xdW90YSgpOgogICAgICAgIHJldHVybiAncmV2aWV3JwogICAgdHJ5OgogICAg
+ICAgIHJldHVybiBhd2FpdCBhc3luY2lvLndhaXRfZm9yKGFzeW5jaW8udG9fdGhyZWFkKGRlZXBz
+ZWVrLCB0ZXh0KSwgdGltZW91dD01KQogICAgZXhjZXB0IChhc3luY2lvLlRpbWVvdXRFcnJvciwg
+T1NFcnJvcik6CiAgICAgICAgcmV0dXJuICdyZXZpZXcnCgoKZGVmIGNoYWxsZW5nZSh1aWQpOgog
+ICAgYSwgYiA9IHNlY3JldHMucmFuZGJlbG93KDE2KSs1LCBzZWNyZXRzLnJhbmRiZWxvdygxNikr
+NQogICAgYW5zd2VyID0gYStiCiAgICBjaG9pY2VzID0gW2Fuc3dlciwgYW5zd2VyKzErc2VjcmV0
+cy5yYW5kYmVsb3coMyksIGFuc3dlci0xLXNlY3JldHMucmFuZGJlbG93KDMpXQogICAgc2VjcmV0
+cy5TeXN0ZW1SYW5kb20oKS5zaHVmZmxlKGNob2ljZXMpCiAgICB0b2tlbiA9IHNlY3JldHMudG9r
+ZW5fdXJsc2FmZSgxMikKICAgIHdpdGggY29ubmVjdCgpIGFzIGRiOgogICAgICAgIGRiLmV4ZWN1
+dGUoJ1VQREFURSB1c2VycyBTRVQgY2hhbGxlbmdlPT8sYW5zd2VyPT8sY2hhbGxlbmdlX21lc3Nh
+Z2U9TlVMTCBXSEVSRSBpZD0/JywgKHRva2VuLGFuc3dlcix1aWQpKQogICAgcmV0dXJuIGEsYixj
+aG9pY2VzLHRva2VuCgoKZGVmIGNoZWNrX2NoYWxsZW5nZSh1aWQsIG1zZ2lkLCB0b2tlbiwgdmFs
+dWUpOgogICAgbm93ID0gdGltZS50aW1lKCkKICAgIHdpdGggY29ubmVjdCgpIGFzIGRiOgogICAg
+ICAgIGRiLmV4ZWN1dGUoJ0JFR0lOIElNTUVESUFURScpCiAgICAgICAgcm93ID0gZGIuZXhlY3V0
+ZSgnU0VMRUNUICogRlJPTSB1c2VycyBXSEVSRSBpZD0/JywgKHVpZCwpKS5mZXRjaG9uZSgpCiAg
+ICAgICAgaWYgbm90IHJvdyBvciByb3dbJ3N0YXR1cyddPT0nYmFubmVkJyBvciByb3dbJ3Zlcmlm
+aWVkJ10gb3Igcm93Wydsb2NrZWQnXT5ub3cgb3Igcm93WydjaGFsbGVuZ2UnXSE9dG9rZW4gb3Ig
+cm93WydjaGFsbGVuZ2VfbWVzc2FnZSddIT1tc2dpZDoKICAgICAgICAgICAgZGIuZXhlY3V0ZSgn
+Q09NTUlUJykKICAgICAgICAgICAgcmV0dXJuICdpbnZhbGlkJwogICAgICAgIGlmIHJvd1snYW5z
+d2VyJ109PXZhbHVlOgogICAgICAgICAgICBkYi5leGVjdXRlKCdVUERBVEUgdXNlcnMgU0VUIHZl
+cmlmaWVkPTEsZmFpbHM9MCxsb2NrZWQ9MCxjaGFsbGVuZ2U9TlVMTCxhbnN3ZXI9TlVMTCBXSEVS
+RSBpZD0/JywgKHVpZCwpKQogICAgICAgICAgICByZXN1bHQgPSAnc3VjY2VzcycKICAgICAgICBl
+bHNlOgogICAgICAgICAgICBmYWlscyA9IHJvd1snZmFpbHMnXSsxCiAgICAgICAgICAgIGlmIGZh
+aWxzPj0zOgogICAgICAgICAgICAgICAgZGIuZXhlY3V0ZSgnVVBEQVRFIHVzZXJzIFNFVCBmYWls
+cz0wLGxvY2tlZD0/LGNoYWxsZW5nZT1OVUxMLGFuc3dlcj1OVUxMIFdIRVJFIGlkPT8nLCAobm93
+K0hPVVIsdWlkKSkKICAgICAgICAgICAgICAgIHJlc3VsdCA9ICdsb2NrZWQnCiAgICAgICAgICAg
+IGVsc2U6CiAgICAgICAgICAgICAgICBkYi5leGVjdXRlKCdVUERBVEUgdXNlcnMgU0VUIGZhaWxz
+PT8sY2hhbGxlbmdlPU5VTEwsYW5zd2VyPU5VTEwgV0hFUkUgaWQ9PycsIChmYWlscyx1aWQpKQog
+ICAgICAgICAgICAgICAgcmVzdWx0ID0gJ3dyb25nJwogICAgICAgIGRiLmV4ZWN1dGUoJ0NPTU1J
+VCcpCiAgICAgICAgcmV0dXJuIHJlc3VsdAoKCmRlZiBzdG9yZV9pbmJveCh1aWQsIGJvZHksIGtp
+bmQpOgogICAgd2l0aCBjb25uZWN0KCkgYXMgZGI6CiAgICAgICAgZGIuZXhlY3V0ZSgnQkVHSU4g
+SU1NRURJQVRFJykKICAgICAgICBzdGF0ZSA9IGRiLmV4ZWN1dGUoJ1NFTEVDVCBzdGF0dXMgRlJP
+TSB1c2VycyBXSEVSRSBpZD0/JywgKHVpZCwpKS5mZXRjaG9uZSgpCiAgICAgICAgaWYgbm90IHN0
+YXRlIG9yIHN0YXRlWydzdGF0dXMnXSAhPSAnbmV3JzoKICAgICAgICAgICAgZGIuZXhlY3V0ZSgn
+Q09NTUlUJykKICAgICAgICAgICAgcmV0dXJuIEZhbHNlCiAgICAgICAgZGIuZXhlY3V0ZSgnVVBE
+QVRFIHVzZXJzIFNFVCBzdGF0dXM9PyBXSEVSRSBpZD0/JywgKCdxdWFyYW50aW5lJyBpZiBraW5k
+PT0nYWQnIGVsc2UgJ3BlbmRpbmcnLHVpZCkpCiAgICAgICAgZGIuZXhlY3V0ZSgnSU5TRVJUIElO
+VE8gaW5ib3godXNlcl9pZCxib2R5LGtpbmQsY3JlYXRlZCkgVkFMVUVTKD8sPyw/LD8pJywgKHVp
+ZCxib2R5LGtpbmQsdGltZS50aW1lKCkpKQogICAgICAgIGRiLmV4ZWN1dGUoJ0NPTU1JVCcpCiAg
+ICAgICAgcmV0dXJuIFRydWUKCgpkZWYgcGVybWl0X25vdGljZSgpOgogICAgbm93ID0gdGltZS50
+aW1lKCkKICAgIHdpdGggY29ubmVjdCgpIGFzIGRiOgogICAgICAgIGRiLmV4ZWN1dGUoJ0JFR0lO
+IElNTUVESUFURScpCiAgICAgICAgbiA9IGRiLmV4ZWN1dGUoIlNFTEVDVCBjb3VudCgqKSBGUk9N
+IGV2ZW50cyBXSEVSRSBraW5kPSdub3RpY2UnIEFORCBhdD4/IiwgKG5vdy02MDAsKSkuZmV0Y2hv
+bmUoKVswXQogICAgICAgIGlmIG48NToKICAgICAgICAgICAgZGIuZXhlY3V0ZSgiSU5TRVJUIElO
+VE8gZXZlbnRzIFZBTFVFUygwLCdub3RpY2UnLD8sTlVMTCkiLCAobm93LCkpCiAgICAgICAgZGIu
+ZXhlY3V0ZSgnQ09NTUlUJykKICAgICAgICByZXR1cm4gbjw1CgoKZGVmIGFjdGlvbih1aWQsIG9w
+ZXJhdGlvbik6CiAgICB3aXRoIGNvbm5lY3QoKSBhcyBkYjoKICAgICAgICBkYi5leGVjdXRlKCdC
+RUdJTiBJTU1FRElBVEUnKQogICAgICAgIHJvdyA9IGRiLmV4ZWN1dGUoJ1NFTEVDVCBzdGF0dXMg
+RlJPTSB1c2VycyBXSEVSRSBpZD0/JywgKHVpZCwpKS5mZXRjaG9uZSgpCiAgICAgICAgaWYgbm90
+IHJvdzoKICAgICAgICAgICAgZGIuZXhlY3V0ZSgnQ09NTUlUJykKICAgICAgICAgICAgcmV0dXJu
+IEZhbHNlCiAgICAgICAgaWYgb3BlcmF0aW9uPT0nYWxsb3cnOgogICAgICAgICAgICBkYi5leGVj
+dXRlKCJVUERBVEUgdXNlcnMgU0VUIHN0YXR1cz0nYWxsb3dlZCcsaWdub3JlZD0wIFdIRVJFIGlk
+PT8iLCAodWlkLCkpCiAgICAgICAgICAgIGRiLmV4ZWN1dGUoJ0RFTEVURSBGUk9NIGluYm94IFdI
+RVJFIHVzZXJfaWQ9PycsICh1aWQsKSkKICAgICAgICBlbGlmIG9wZXJhdGlvbj09J2Jhbic6CiAg
+ICAgICAgICAgIGRiLmV4ZWN1dGUoIlVQREFURSB1c2VycyBTRVQgc3RhdHVzPSdiYW5uZWQnLGln
+bm9yZWQ9MCBXSEVSRSBpZD0/IiwgKHVpZCwpKQogICAgICAgICAgICBkYi5leGVjdXRlKCdERUxF
+VEUgRlJPTSBpbmJveCBXSEVSRSB1c2VyX2lkPT8nLCAodWlkLCkpCiAgICAgICAgZWxpZiBvcGVy
+YXRpb249PSdpZ25vcmUnOgogICAgICAgICAgICBkYi5leGVjdXRlKCJVUERBVEUgdXNlcnMgU0VU
+IHN0YXR1cz0naWdub3JlZCcsaWdub3JlZD0/IFdIRVJFIGlkPT8iLCAodGltZS50aW1lKCkrODY0
+MDAsdWlkKSkKICAgICAgICAgICAgZGIuZXhlY3V0ZSgnREVMRVRFIEZST00gaW5ib3ggV0hFUkUg
+dXNlcl9pZD0/JywgKHVpZCwpKQogICAgICAgIGVsaWYgb3BlcmF0aW9uPT0ndW5iYW4nOgogICAg
+ICAgICAgICBkYi5leGVjdXRlKCJVUERBVEUgdXNlcnMgU0VUIHN0YXR1cz0nbmV3JyxpZ25vcmVk
+PTAgV0hFUkUgaWQ9PyBBTkQgc3RhdHVzPSdiYW5uZWQnIiwgKHVpZCwpKQogICAgICAgIGVsc2U6
+CiAgICAgICAgICAgIGRiLmV4ZWN1dGUoJ0NPTU1JVCcpCiAgICAgICAgICAgIHJldHVybiBGYWxz
+ZQogICAgICAgIGRiLmV4ZWN1dGUoJ0RFTEVURSBGUk9NIGJ1dHRvbnMgV0hFUkUgdXNlcl9pZD0/
+JywgKHVpZCwpKQogICAgICAgIGRiLmV4ZWN1dGUoJ0NPTU1JVCcpCiAgICAgICAgcmV0dXJuIFRy
+dWUKCgpkZWYga2Iocm93cyk6CiAgICBmcm9tIHRlbGVncmFtIGltcG9ydCBJbmxpbmVLZXlib2Fy
+ZEJ1dHRvbiwgSW5saW5lS2V5Ym9hcmRNYXJrdXAKICAgIHJldHVybiBJbmxpbmVLZXlib2FyZE1h
+cmt1cChbW0lubGluZUtleWJvYXJkQnV0dG9uKGxhYmVsLCBjYWxsYmFja19kYXRhPWRhdGEpIGZv
+ciBsYWJlbCxkYXRhIGluIHJvd10gZm9yIHJvdyBpbiByb3dzXSkKCgpkZWYgcHJpdmF0ZSh1cGRh
+dGUpOgogICAgY2hhdCwgc2VuZGVyID0gdXBkYXRlLmVmZmVjdGl2ZV9jaGF0LCB1cGRhdGUuZWZm
+ZWN0aXZlX3VzZXIKICAgIHJldHVybiBib29sKGNoYXQgYW5kIHNlbmRlciBhbmQgY2hhdC50eXBl
+PT0ncHJpdmF0ZScgYW5kIGNoYXQuaWQ9PXNlbmRlci5pZCkKCgphc3luYyBkZWYgbmV3X2NoYWxs
+ZW5nZShtZXNzYWdlLCB1aWQsIG5hbWUsIGVkaXQ9RmFsc2UpOgogICAgYSxiLGNob2ljZXMsdG9r
+ZW4gPSBjaGFsbGVuZ2UodWlkKQogICAgdGV4dCA9IGYn5L2g5aW977yMe25hbWV977yBXG5cbuas
+oui/juS9v+eUqOWPjOWQkeiBiuWkqeacuuWZqOS6uuOAglxu5L2g5Y+v5Lul55u05o6l5Zyo6L+Z
+6YeM5Y+R6YCB5raI5oGv77yM566h55CG5ZGY5Lya5bC95b+r5Zue5aSN5L2g44CCXG5cbuivt+Wu
+jOaIkOS6uuacuumqjOivge+8mnthfSArIHtifSA9ID8nCiAgICBtYXJrdXAgPSBrYihbWyhzdHIo
+biksZid2Ont0b2tlbn06e259JykgZm9yIG4gaW4gY2hvaWNlc11dKQogICAgaWYgZWRpdDoKICAg
+ICAgICBzZW50ID0gYXdhaXQgbWVzc2FnZS5lZGl0X3RleHQodGV4dCwgcmVwbHlfbWFya3VwPW1h
+cmt1cCkKICAgICAgICBtaWQgPSBtZXNzYWdlLm1lc3NhZ2VfaWQgaWYgc2VudCBpcyBUcnVlIGVs
+c2Ugc2VudC5tZXNzYWdlX2lkCiAgICBlbHNlOgogICAgICAgIHNlbnQgPSBhd2FpdCBtZXNzYWdl
+LnJlcGx5X3RleHQodGV4dCwgcmVwbHlfbWFya3VwPW1hcmt1cCkKICAgICAgICBtaWQgPSBzZW50
+Lm1lc3NhZ2VfaWQKICAgIHdpdGggY29ubmVjdCgpIGFzIGRiOgogICAgICAgIGRiLmV4ZWN1dGUo
+J1VQREFURSB1c2VycyBTRVQgY2hhbGxlbmdlX21lc3NhZ2U9PyBXSEVSRSBpZD0/IEFORCBjaGFs
+bGVuZ2U9PycsIChtaWQsdWlkLHRva2VuKSkKCgphc3luYyBkZWYgc3RhcnQodXBkYXRlLCBjb250
+ZXh0KToKICAgIGlmIG5vdCBwcml2YXRlKHVwZGF0ZSk6CiAgICAgICAgcmV0dXJuCiAgICB1aWQg
+PSB1cGRhdGUuZWZmZWN0aXZlX3VzZXIuaWQKICAgIGlmIHVpZD09QURNSU46CiAgICAgICAgYXdh
+aXQgdXBkYXRlLm1lc3NhZ2UucmVwbHlfdGV4dCgn566h55CG5ZGY6I+c5Y2V77yaL3BlbmRpbmcg
+5b6F5a6hIC9jb250YWN0cyDogZTns7vkurogL2JsYWNrbGlzdCDpu5HlkI3ljZUgL3N0YXRzIOe7
+n+iuoSAvc2V0dGluZ3Mg6K6+572uIC9wYXVzZSDmmoLlgZzmiJbmgaLlpI0nKQogICAgICAgIHJl
+dHVybgogICAgcm93ID0gdXNlcih1aWQpCiAgICBpZiByb3dbJ3N0YXR1cyddPT0nYmFubmVkJzoK
+ICAgICAgICByZXR1cm4KICAgIGlmIHJvd1snbG9ja2VkJ10+dGltZS50aW1lKCk6CiAgICAgICAg
+YXdhaXQgdXBkYXRlLm1lc3NhZ2UucmVwbHlfdGV4dCgn6aqM6K+B5bey6ZSB5a6a77yM6K+356iN
+5ZCO5YaN6K+V44CCJykKICAgIGVsaWYgcm93Wyd2ZXJpZmllZCddOgogICAgICAgIGF3YWl0IHVw
+ZGF0ZS5tZXNzYWdlLnJlcGx5X3RleHQoJ+ivt+ebtOaOpeWPkemAgeS9oOeahOeVmeiogOOAglxu
+6aaW5qyh6IGU57O75LuF5pSv5oyB5paH5a2X5raI5oGv44CCXG5cbicrTk9USUNFKQogICAgZWxz
+ZToKICAgICAgICBhd2FpdCBuZXdfY2hhbGxlbmdlKHVwZGF0ZS5tZXNzYWdlLHVpZCxnZXRhdHRy
+KHVwZGF0ZS5lZmZlY3RpdmVfdXNlciwgJ2Z1bGxfbmFtZScsIE5vbmUpIG9yIHVwZGF0ZS5lZmZl
+Y3RpdmVfdXNlci5maXJzdF9uYW1lIG9yICfmnIvlj4snKQoKCmFzeW5jIGRlZiBwcml2YWN5KHVw
+ZGF0ZSwgY29udGV4dCk6CiAgICBpZiBwcml2YXRlKHVwZGF0ZSkgYW5kIHVzZXIodXBkYXRlLmVm
+ZmVjdGl2ZV91c2VyLmlkKVsnc3RhdHVzJ10hPSdiYW5uZWQnOgogICAgICAgIGF3YWl0IHVwZGF0
+ZS5tZXNzYWdlLnJlcGx5X3RleHQoUFJJVkFDWSkKCgphc3luYyBkZWYgbm90aWZ5KGNvbnRleHQs
+IHVpZCwgYm9keSwga2luZCk6CiAgICAjIE5vdGlmaWNhdGlvbiByZXNlcnZhdGlvbiBpcyBnbG9i
+YWw7IG5ldmVyIG5vdGlmeSBxdWFyYW50aW5lZCBpdGVtcyBhdXRvbWF0aWNhbGx5LgogICAgaWYg
+a2luZD09J2FkJyBvciBub3QgcGVybWl0X25vdGljZSgpOgogICAgICAgIHJldHVybgogICAgc2Vu
+dCA9IGF3YWl0IGNvbnRleHQuYm90LnNlbmRfbWVzc2FnZShjaGF0X2lkPUFETUlOLCB0ZXh0PWYn
+55So5oi3IHt1aWR9IOeahOmmluasoeeVmeiogO+8iHtraW5kfe+8ie+8mlxue2JvZHl9JykKICAg
+IHdpdGggY29ubmVjdCgpIGFzIGRiOgogICAgICAgIGRiLmV4ZWN1dGUoJ0lOU0VSVCBPUiBSRVBM
+QUNFIElOVE8gcmVwbHlfbWFwIFZBTFVFUyg/LD8pJywgKHNlbnQubWVzc2FnZV9pZCx1aWQpKQog
+ICAgICAgIGRiLmV4ZWN1dGUoJ1VQREFURSBpbmJveCBTRVQgbm90aWZpZWQ9MSBXSEVSRSB1c2Vy
+X2lkPT8nLCAodWlkLCkpCiAgICBhd2FpdCBhdHRhY2hfYnV0dG9ucyhjb250ZXh0LCBzZW50Lm1l
+c3NhZ2VfaWQsIHVpZCkKCgphc3luYyBkZWYgYXR0YWNoX2J1dHRvbnMoY29udGV4dCwgbWlkLCB1
+aWQpOgogICAgbGFiZWxzID0gWygn5YWB6K64JywnYWxsb3cnKSwoJ+aLiem7kScsJ2JhbicpLCgn
+5b+955WlMjRoJywnaWdub3JlJyksKCfotYTmlpknLCdpbmZvJyldCiAgICByb3dzID0gW10KICAg
+IHdpdGggY29ubmVjdCgpIGFzIGRiOgogICAgICAgIGZvciBsYWJlbCxvcCBpbiBsYWJlbHM6CiAg
+ICAgICAgICAgIHRva2VuID0gc2VjcmV0cy50b2tlbl91cmxzYWZlKDEyKQogICAgICAgICAgICBk
+Yi5leGVjdXRlKCdJTlNFUlQgSU5UTyBidXR0b25zIFZBTFVFUyg/LD8sPyw/KScsICh0b2tlbixv
+cCx1aWQsbWlkKSkKICAgICAgICAgICAgcm93cy5hcHBlbmQoKGxhYmVsLCAnYTonK3Rva2VuKSkK
+ICAgIGF3YWl0IGNvbnRleHQuYm90LmVkaXRfbWVzc2FnZV9yZXBseV9tYXJrdXAoY2hhdF9pZD1B
+RE1JTixtZXNzYWdlX2lkPW1pZCxyZXBseV9tYXJrdXA9a2IoW3Jvd3NdKSkKCgphc3luYyBkZWYg
+Y2FsbGJhY2sodXBkYXRlLCBjb250ZXh0KToKICAgIHEgPSB1cGRhdGUuY2FsbGJhY2tfcXVlcnkK
+ICAgIGlmIG5vdCBwcml2YXRlKHVwZGF0ZSkgb3Igbm90IHEubWVzc2FnZSBvciBub3QgcS5kYXRh
+OgogICAgICAgIHJldHVybgogICAgdWlkID0gdXBkYXRlLmVmZmVjdGl2ZV91c2VyLmlkCiAgICBp
+ZiBxLmRhdGEuc3RhcnRzd2l0aCgndjonKSBhbmQgdWlkIT1BRE1JTjoKICAgICAgICB0cnk6CiAg
+ICAgICAgICAgIF8sdG9rZW4sdmFsdWUgPSBxLmRhdGEuc3BsaXQoJzonKQogICAgICAgICAgICB2
+YWx1ZSA9IGludCh2YWx1ZSkKICAgICAgICBleGNlcHQgVmFsdWVFcnJvcjoKICAgICAgICAgICAg
+YXdhaXQgcS5hbnN3ZXIoKQogICAgICAgICAgICByZXR1cm4KICAgICAgICByZXN1bHQgPSBjaGVj
+a19jaGFsbGVuZ2UodWlkLHEubWVzc2FnZS5tZXNzYWdlX2lkLHRva2VuLHZhbHVlKQogICAgICAg
+IGF3YWl0IHEuYW5zd2VyKCkKICAgICAgICBpZiByZXN1bHQ9PSdzdWNjZXNzJzoKICAgICAgICAg
+ICAgYXdhaXQgcS5tZXNzYWdlLmVkaXRfdGV4dCgn4pyFIOmqjOivgeaIkOWKn1xuXG7or7fnm7Tm
+jqXlj5HpgIHkvaDnmoTnlZnoqIDjgIJcbummluasoeiBlOezu+S7heaUr+aMgeaWh+Wtl+a2iOaB
+r+OAglxuXG4nK05PVElDRSkKICAgICAgICBlbGlmIHJlc3VsdD09J3dyb25nJzoKICAgICAgICAg
+ICAgYXdhaXQgbmV3X2NoYWxsZW5nZShxLm1lc3NhZ2UsdWlkLHVwZGF0ZS5lZmZlY3RpdmVfdXNl
+ci5maXJzdF9uYW1lIG9yICfmnIvlj4snLGVkaXQ9VHJ1ZSkKICAgICAgICBlbGlmIHJlc3VsdD09
+J2xvY2tlZCc6CiAgICAgICAgICAgIGF3YWl0IHEubWVzc2FnZS5lZGl0X3RleHQoJ+mqjOivgeWk
+sei0peasoeaVsOi/h+Wkmu+8jOivtyAxIOWwj+aXtuWQjumHjeaWsCAvc3RhcnTjgIInKQogICAg
+ICAgIHJldHVybgogICAgaWYgcS5kYXRhLnN0YXJ0c3dpdGgoJ2E6JykgYW5kIHVpZD09QURNSU46
+CiAgICAgICAgd2l0aCBjb25uZWN0KCkgYXMgZGI6CiAgICAgICAgICAgIHJvdyA9IGRiLmV4ZWN1
+dGUoJ1NFTEVDVCAqIEZST00gYnV0dG9ucyBXSEVSRSB0b2tlbj0/IEFORCBtZXNzYWdlX2lkPT8n
+LCAocS5kYXRhWzI6XSxxLm1lc3NhZ2UubWVzc2FnZV9pZCkpLmZldGNob25lKCkKICAgICAgICBh
+d2FpdCBxLmFuc3dlcigpCiAgICAgICAgaWYgbm90IHJvdzoKICAgICAgICAgICAgcmV0dXJuCiAg
+ICAgICAgdGFyZ2V0LG9wID0gcm93Wyd1c2VyX2lkJ10scm93WydhY3Rpb24nXQogICAgICAgIGlm
+IG9wPT0naW5mbyc6CiAgICAgICAgICAgIHN0YXRlID0gdXNlcih0YXJnZXQpCiAgICAgICAgICAg
+IGF3YWl0IGNvbnRleHQuYm90LnNlbmRfbWVzc2FnZShBRE1JTiwgZifnlKjmiLcgSUTvvJp7dGFy
+Z2V0fVxu54q25oCB77yae3N0YXRlWyJzdGF0dXMiXX1cbumqjOivge+8mnsi5pivIiBpZiBzdGF0
+ZVsidmVyaWZpZWQiXSBlbHNlICLlkKYifScpCiAgICAgICAgZWxzZToKICAgICAgICAgICAgYWN0
+aW9uKHRhcmdldCxvcCkKICAgICAgICAgICAgYXdhaXQgcS5tZXNzYWdlLmVkaXRfcmVwbHlfbWFy
+a3VwKHJlcGx5X21hcmt1cD1Ob25lKQogICAgICAgICAgICBhd2FpdCBjb250ZXh0LmJvdC5zZW5k
+X21lc3NhZ2UoQURNSU4sIGYn55So5oi3IHt0YXJnZXR977yae29wfScpCiAgICAgICAgcmV0dXJu
+CiAgICBhd2FpdCBxLmFuc3dlcigpCgoKYXN5bmMgZGVmIGluY29taW5nKHVwZGF0ZSwgY29udGV4
+dCk6CiAgICBpZiBub3QgcHJpdmF0ZSh1cGRhdGUpOgogICAgICAgIHJldHVybgogICAgbWVzc2Fn
+ZSA9IHVwZGF0ZS5tZXNzYWdlCiAgICB1aWQgPSB1cGRhdGUuZWZmZWN0aXZlX3VzZXIuaWQKICAg
+IGlmIHVpZD09QURNSU46CiAgICAgICAgYXdhaXQgYWRtaW5fcmVwbHkodXBkYXRlLGNvbnRleHQp
+CiAgICAgICAgcmV0dXJuCiAgICBjbGVhbnVwKCkKICAgIHJvdyA9IHVzZXIodWlkKQogICAgaWYg
+cm93WydzdGF0dXMnXT09J2Jhbm5lZCc6CiAgICAgICAgcmV0dXJuCiAgICBpZiBub3Qgcm93Wyd2
+ZXJpZmllZCddOgogICAgICAgIGF3YWl0IG1lc3NhZ2UucmVwbHlfdGV4dCgn6K+35YWI5L2/55So
+IC9zdGFydCDlrozmiJDkurrmnLrpqozor4HjgIInKQogICAgICAgIHJldHVybgogICAgaWYgc2V0
+dGluZygncGF1c2VkJyk6CiAgICAgICAgYXdhaXQgbWVzc2FnZS5yZXBseV90ZXh0KCfmnI3liqHm
+moLml7bmmoLlgZzvvIzor7fnqI3lkI7lho3or5XjgIInKQogICAgICAgIHJldHVybgogICAgaWYg
+cm93WydzdGF0dXMnXT09J2lnbm9yZWQnOgogICAgICAgIGlmIHJvd1snaWdub3JlZCddPnRpbWUu
+dGltZSgpOgogICAgICAgICAgICByZXR1cm4KICAgICAgICB3aXRoIGNvbm5lY3QoKSBhcyBkYjoK
+ICAgICAgICAgICAgZGIuZXhlY3V0ZSgiVVBEQVRFIHVzZXJzIFNFVCBzdGF0dXM9J25ldycsaWdu
+b3JlZD0wIFdIRVJFIGlkPT8gQU5EIHN0YXR1cz0naWdub3JlZCcgQU5EIGlnbm9yZWQ8PT8iLCAo
+dWlkLHRpbWUudGltZSgpKSkKICAgICAgICByb3cgPSB1c2VyKHVpZCkKICAgIGlmIHJvd1snc3Rh
+dHVzJ10gaW4gKCdwZW5kaW5nJywncXVhcmFudGluZScpOgogICAgICAgIHJldHVybgogICAgaWYg
+cm93WydzdGF0dXMnXT09J2FsbG93ZWQnOgogICAgICAgIGlmIG5vdCByYXRlKHVpZCwnYWxsb3dl
+ZCcsMTAsNjApOgogICAgICAgICAgICByZXR1cm4KICAgICAgICBzZW50ID0gYXdhaXQgY29udGV4
+dC5ib3QuY29weV9tZXNzYWdlKGNoYXRfaWQ9QURNSU4sZnJvbV9jaGF0X2lkPXVpZCxtZXNzYWdl
+X2lkPW1lc3NhZ2UubWVzc2FnZV9pZCkKICAgICAgICB3aXRoIGNvbm5lY3QoKSBhcyBkYjoKICAg
+ICAgICAgICAgZGIuZXhlY3V0ZSgnSU5TRVJUIE9SIFJFUExBQ0UgSU5UTyByZXBseV9tYXAgVkFM
+VUVTKD8sPyknLCAoc2VudC5tZXNzYWdlX2lkLHVpZCkpCiAgICAgICAgcmV0dXJuCiAgICBpZiBu
+b3QgbWVzc2FnZS50ZXh0IG9yIGxlbihtZXNzYWdlLnRleHQpPjUwMDoKICAgICAgICBhd2FpdCBt
+ZXNzYWdlLnJlcGx5X3RleHQoJ+mmluasoeiBlOezu+S7heaUr+aMgSA1MDAg5a2X5Lul5YaF55qE
+5paH5a2X5raI5oGv44CCJykKICAgICAgICByZXR1cm4KICAgIHRleHQgPSBtZXNzYWdlLnRleHQu
+c3RyaXAoKQogICAgaWYgbm90IHRleHQ6CiAgICAgICAgcmV0dXJuCiAgICBkaWdlc3QgPSBoYXNo
+bGliLnNoYTI1Nih0ZXh0LmVuY29kZSgpKS5oZXhkaWdlc3QoKQogICAgaWYgbm90IHJhdGUodWlk
+LCdmaXJzdCcsMyw2MDAsZGlnZXN0KToKICAgICAgICBraW5kID0gJ3JldmlldycKICAgIGVsaWYg
+KGxvY2FsX2NsYXNzaWZ5KHRleHQpPT0nYWQnIG9yIGdldGF0dHIobWVzc2FnZSwndmlhX2JvdCcs
+Tm9uZSkKICAgICAgICAgIG9yIGdldGF0dHIobWVzc2FnZSwnZm9yd2FyZF9vcmlnaW4nLE5vbmUp
+IG9yIGdldGF0dHIobWVzc2FnZSwnYnVzaW5lc3NfY29ubmVjdGlvbl9pZCcsTm9uZSkKICAgICAg
+ICAgIG9yIGFueShnZXRhdHRyKGVudGl0eSwndHlwZScsTm9uZSkgaW4gKCd1cmwnLCd0ZXh0X2xp
+bmsnKSBmb3IgZW50aXR5IGluIChnZXRhdHRyKG1lc3NhZ2UsJ2VudGl0aWVzJyxOb25lKSBvciBb
+XSkpKToKICAgICAgICBraW5kID0gJ2FkJwogICAgZWxzZToKICAgICAgICBraW5kID0gYXdhaXQg
+Y2xhc3NpZnkodGV4dCkKICAgIGlmIHN0b3JlX2luYm94KHVpZCx0ZXh0LGtpbmQpOgogICAgICAg
+IGF3YWl0IG5vdGlmeShjb250ZXh0LHVpZCx0ZXh0LGtpbmQpCgoKYXN5bmMgZGVmIGFkbWluX3Jl
+cGx5KHVwZGF0ZSwgY29udGV4dCk6CiAgICBtc2cgPSB1cGRhdGUubWVzc2FnZQogICAgaWYgbm90
+IG1zZy5yZXBseV90b19tZXNzYWdlOgogICAgICAgIHJldHVybgogICAgd2l0aCBjb25uZWN0KCkg
+YXMgZGI6CiAgICAgICAgcm93ID0gZGIuZXhlY3V0ZSgnU0VMRUNUIHVzZXJfaWQgRlJPTSByZXBs
+eV9tYXAgV0hFUkUgbWVzc2FnZV9pZD0/JywgKG1zZy5yZXBseV90b19tZXNzYWdlLm1lc3NhZ2Vf
+aWQsKSkuZmV0Y2hvbmUoKQogICAgaWYgbm90IHJvdzoKICAgICAgICBhd2FpdCBtc2cucmVwbHlf
+dGV4dCgn5rKh5pyJ5a+55bqU55qE55So5oi377yM5peg5rOV5Zue5aSN44CCJykKICAgICAgICBy
+ZXR1cm4KICAgIHVpZCA9IHJvd1sndXNlcl9pZCddCiAgICBpZiB1c2VyKHVpZClbJ3N0YXR1cydd
+PT0nYmFubmVkJzoKICAgICAgICBhd2FpdCBtc2cucmVwbHlfdGV4dCgn55So5oi35bey5ouJ6buR
+77yM6K+35YWI6Kej6Zmk44CCJykKICAgICAgICByZXR1cm4KICAgIGF3YWl0IGNvbnRleHQuYm90
+LmNvcHlfbWVzc2FnZShjaGF0X2lkPXVpZCxmcm9tX2NoYXRfaWQ9QURNSU4sbWVzc2FnZV9pZD1t
+c2cubWVzc2FnZV9pZCkKICAgIGFjdGlvbih1aWQsJ2FsbG93JykKCgphc3luYyBkZWYgYWRtaW5f
+Y29tbWFuZCh1cGRhdGUsIGNvbnRleHQpOgogICAgaWYgbm90IHByaXZhdGUodXBkYXRlKSBvciB1
+cGRhdGUuZWZmZWN0aXZlX3VzZXIuaWQhPUFETUlOOgogICAgICAgIHJldHVybgogICAgY21kID0g
+dXBkYXRlLm1lc3NhZ2UudGV4dC5zcGxpdCgpWzBdLnNwbGl0KCdAJylbMF0KICAgIGNsZWFudXAo
+KQogICAgaWYgY21kPT0nL3BhdXNlJzoKICAgICAgICBhd2FpdCB1cGRhdGUubWVzc2FnZS5yZXBs
+eV90ZXh0KCfmmoLlgZzvvJonKygn5byAJyBpZiB0b2dnbGUoJ3BhdXNlZCcpIGVsc2UgJ+WFsycp
+KQogICAgZWxpZiBjbWQ9PScvc2V0dGluZ3MnOgogICAgICAgIGFyZ3MgPSBjb250ZXh0LmFyZ3MK
+ICAgICAgICBpZiBhcmdzIGFuZCBhcmdzWzBdPT0nYWknOgogICAgICAgICAgICB0b2dnbGUoJ2Fp
+JykKICAgICAgICBhd2FpdCB1cGRhdGUubWVzc2FnZS5yZXBseV90ZXh0KCdBSe+8micrKCflvIAn
+IGlmIHNldHRpbmcoJ2FpJykgZWxzZSAn5YWzJykrJ++8m+S9v+eUqCAvc2V0dGluZ3MgYWkg5YiH
+5o2i44CC5YWz6Zet5ZCO6aaW5qyh55WZ6KiA6L+b5YWl5b6F5a6h44CCJykKICAgIGVsaWYgY21k
+PT0nL3N0YXRzJzoKICAgICAgICB3aXRoIGNvbm5lY3QoKSBhcyBkYjoKICAgICAgICAgICAgY291
+bnRzID0gZGIuZXhlY3V0ZSgnU0VMRUNUIHN0YXR1cyxjb3VudCgqKSBuIEZST00gdXNlcnMgR1JP
+VVAgQlkgc3RhdHVzJykuZmV0Y2hhbGwoKQogICAgICAgICAgICBkYXkgPSBkYXRldGltZS5ub3co
+Wm9uZUluZm8oJ0FzaWEvU2hhbmdoYWknKSkuZGF0ZSgpLmlzb2Zvcm1hdCgpCiAgICAgICAgICAg
+IHEgPSBkYi5leGVjdXRlKCdTRUxFQ1QgY291bnQgRlJPTSBxdW90YSBXSEVSRSBkYXk9PycsKGRh
+eSwpKS5mZXRjaG9uZSgpCiAgICAgICAgYXdhaXQgdXBkYXRlLm1lc3NhZ2UucmVwbHlfdGV4dCgn
+55So5oi354q25oCB77yaJysnLCAnLmpvaW4oZid7clsic3RhdHVzIl19PXtyWyJuIl19JyBmb3Ig
+ciBpbiBjb3VudHMpK2YnXG7ku4rml6UgQUnvvJp7cVswXSBpZiBxIGVsc2UgMH0vNDQ0JykKICAg
+IGVsaWYgY21kIGluICgnL3BlbmRpbmcnLCcvY29udGFjdHMnLCcvYmxhY2tsaXN0Jyk6CiAgICAg
+ICAgaWYgY21kPT0nL3BlbmRpbmcnOgogICAgICAgICAgICB3aXRoIGNvbm5lY3QoKSBhcyBkYjoK
+ICAgICAgICAgICAgICAgIHJvd3MgPSBkYi5leGVjdXRlKCJTRUxFQ1QgaS51c2VyX2lkLGkuYm9k
+eSxpLmtpbmQgRlJPTSBpbmJveCBpIEpPSU4gdXNlcnMgdSBPTiB1LmlkPWkudXNlcl9pZCBXSEVS
+RSB1LnN0YXR1cyBJTiAoJ3BlbmRpbmcnLCdxdWFyYW50aW5lJykgT1JERVIgQlkgaS5jcmVhdGVk
+IExJTUlUIDUwIikuZmV0Y2hhbGwoKQogICAgICAgICAgICBpZiBub3Qgcm93czoKICAgICAgICAg
+ICAgICAgIGF3YWl0IHVwZGF0ZS5tZXNzYWdlLnJlcGx5X3RleHQoJ+aaguaXoOW+heWuoeaIluma
+lOemu+eVmeiogOOAgicpCiAgICAgICAgICAgIGZvciByb3cgaW4gcm93czoKICAgICAgICAgICAg
+ICAgIHNlbnQgPSBhd2FpdCBjb250ZXh0LmJvdC5zZW5kX21lc3NhZ2UoQURNSU4sZifnlKjmiLcg
+e3Jvd1sidXNlcl9pZCJdfe+8iHtyb3dbImtpbmQiXX3vvInvvJpcbntyb3dbImJvZHkiXX0nKQog
+ICAgICAgICAgICAgICAgd2l0aCBjb25uZWN0KCkgYXMgZGI6CiAgICAgICAgICAgICAgICAgICAg
+ZGIuZXhlY3V0ZSgnSU5TRVJUIE9SIFJFUExBQ0UgSU5UTyByZXBseV9tYXAgVkFMVUVTKD8sPykn
+LChzZW50Lm1lc3NhZ2VfaWQscm93Wyd1c2VyX2lkJ10pKQogICAgICAgICAgICAgICAgYXdhaXQg
+YXR0YWNoX2J1dHRvbnMoY29udGV4dCxzZW50Lm1lc3NhZ2VfaWQscm93Wyd1c2VyX2lkJ10pCiAg
+ICAgICAgZWxzZToKICAgICAgICAgICAgc3RhdHVzID0gJ2FsbG93ZWQnIGlmIGNtZD09Jy9jb250
+YWN0cycgZWxzZSAnYmFubmVkJwogICAgICAgICAgICB3aXRoIGNvbm5lY3QoKSBhcyBkYjoKICAg
+ICAgICAgICAgICAgIHJvd3MgPSBkYi5leGVjdXRlKCdTRUxFQ1QgaWQgRlJPTSB1c2VycyBXSEVS
+RSBzdGF0dXM9PyBPUkRFUiBCWSBpZCBMSU1JVCAxMDAnLChzdGF0dXMsKSkuZmV0Y2hhbGwoKQog
+ICAgICAgICAgICBhd2FpdCB1cGRhdGUubWVzc2FnZS5yZXBseV90ZXh0KCgn6IGU57O75Lq6JyBp
+ZiBzdGF0dXM9PSdhbGxvd2VkJyBlbHNlICfpu5HlkI3ljZUnKSsn77yaJysoJywgJy5qb2luKHN0
+cihyWydpZCddKSBmb3IgciBpbiByb3dzKSBvciAn5pegJykrJ1xu5L2/55SoIC91bmJhbiDnlKjm
+iLdJRCDop6PpmaTmi4npu5HjgIInKQogICAgZWxpZiBjbWQ9PScvdW5iYW4nOgogICAgICAgIHRy
+eToKICAgICAgICAgICAgdGFyZ2V0ID0gaW50KGNvbnRleHQuYXJnc1swXSkKICAgICAgICBleGNl
+cHQgKFZhbHVlRXJyb3IsSW5kZXhFcnJvcik6CiAgICAgICAgICAgIGF3YWl0IHVwZGF0ZS5tZXNz
+YWdlLnJlcGx5X3RleHQoJ+eUqOazle+8mi91bmJhbiDnlKjmiLdJRCcpCiAgICAgICAgICAgIHJl
+dHVybgogICAgICAgIGFjdGlvbih0YXJnZXQsJ3VuYmFuJykKICAgICAgICBhd2FpdCB1cGRhdGUu
+bWVzc2FnZS5yZXBseV90ZXh0KCflt7LlpITnkIbjgIInKQoKCmFzeW5jIGRlZiBob3VzZWtlZXBp
+bmcoYXBwKToKICAgIGFzeW5jIGRlZiBsb29wKCk6CiAgICAgICAgd2hpbGUgVHJ1ZToKICAgICAg
+ICAgICAgY2xlYW51cCgpCiAgICAgICAgICAgIGF3YWl0IGFzeW5jaW8uc2xlZXAoNjApCiAgICBh
+cHAuYm90X2RhdGFbJ2NsZWFudXBfdGFzayddID0gYXN5bmNpby5jcmVhdGVfdGFzayhsb29wKCkp
+CgoKYXN5bmMgZGVmIHN0b3BfaG91c2VrZWVwaW5nKGFwcCk6CiAgICB0YXNrID0gYXBwLmJvdF9k
+YXRhLnBvcCgnY2xlYW51cF90YXNrJywgTm9uZSkKICAgIGlmIHRhc2s6CiAgICAgICAgdGFzay5j
+YW5jZWwoKQogICAgICAgIHRyeToKICAgICAgICAgICAgYXdhaXQgdGFzawogICAgICAgIGV4Y2Vw
+dCBhc3luY2lvLkNhbmNlbGxlZEVycm9yOgogICAgICAgICAgICBwYXNzCgoKYXN5bmMgZGVmIHNh
+ZmVfZXJyb3IodXBkYXRlLCBjb250ZXh0KToKICAgICMgRG8gbm90IGxvZyBleGNlcHRpb24gc3Ry
+aW5ncywgcmVxdWVzdCBVUkxzLCBtZXNzYWdlIGNvbnRlbnRzIG9yIGNyZWRlbnRpYWxzLgogICAg
+bG9nZ2luZy5nZXRMb2dnZXIoJ2Nhc2FtYWcnKS53YXJuaW5nKCd1cGRhdGUgcHJvY2Vzc2luZyBm
+YWlsZWQnKQoKCmRlZiBjb25maWd1cmVkX2FkbWluKCk6CiAgICB2YWx1ZSA9IG9zLmVudmlyb24u
+Z2V0KCdDQVNBTUFHX0FETUlOX0lEJywgJycpCiAgICBpZiBub3QgcmUuZnVsbG1hdGNoKHInWzAt
+OV0rJywgdmFsdWUpOgogICAgICAgIHJhaXNlIFN5c3RlbUV4aXQoJ0NBU0FNQUdfQURNSU5fSUQg
+5b+F6aG75piv5q2j5pW05pWwJykKICAgIHRyeToKICAgICAgICBhZG1pbiA9IGludCh2YWx1ZSkK
+ICAgIGV4Y2VwdCBWYWx1ZUVycm9yOgogICAgICAgIHJhaXNlIFN5c3RlbUV4aXQoJ0NBU0FNQUdf
+QURNSU5fSUQg5b+F6aG75piv5q2j5pW05pWwJykgZnJvbSBOb25lCiAgICBpZiBhZG1pbiA8PSAw
+OgogICAgICAgIHJhaXNlIFN5c3RlbUV4aXQoJ0NBU0FNQUdfQURNSU5fSUQg5b+F6aG75piv5q2j
+5pW05pWwJykKICAgIHJldHVybiBhZG1pbgoKCmRlZiBtYWluKCk6CiAgICBnbG9iYWwgQURNSU4K
+ICAgIEFETUlOID0gY29uZmlndXJlZF9hZG1pbigpCiAgICBmcm9tIHRlbGVncmFtLmV4dCBpbXBv
+cnQgQXBwbGljYXRpb24sIENhbGxiYWNrUXVlcnlIYW5kbGVyLCBDb21tYW5kSGFuZGxlciwgTWVz
+c2FnZUhhbmRsZXIsIGZpbHRlcnMKICAgIHRva2VuID0gb3MuZW52aXJvbi5nZXQoJ0NBU0FNQUdf
+Qk9UX1RPS0VOJykKICAgIGlmIG5vdCB0b2tlbjoKICAgICAgICByYWlzZSBTeXN0ZW1FeGl0KCfn
+vLrlsJEgQ0FTQU1BR19CT1RfVE9LRU4nKQogICAgb3MudW1hc2soMG8wNzcpCiAgICAjIFNESyBh
+bmQgSFRUUCBleGNlcHRpb25zIGNhbiBjb250YWluIHJlcXVlc3QgVVJMcyB3aXRoIHRoZSBib3Qg
+dG9rZW4uCiAgICBsb2dnaW5nLmRpc2FibGUobG9nZ2luZy5DUklUSUNBTCkKICAgIGluaXRfZGIo
+KQogICAgYXBwID0gQXBwbGljYXRpb24uYnVpbGRlcigpLnRva2VuKHRva2VuKS5jb25jdXJyZW50
+X3VwZGF0ZXMoRmFsc2UpLnBvc3RfaW5pdChob3VzZWtlZXBpbmcpLnBvc3Rfc2h1dGRvd24oc3Rv
+cF9ob3VzZWtlZXBpbmcpLmJ1aWxkKCkKICAgIGFwcC5hZGRfZXJyb3JfaGFuZGxlcihzYWZlX2Vy
+cm9yKQogICAgYXBwLmFkZF9oYW5kbGVyKENvbW1hbmRIYW5kbGVyKCdzdGFydCcsIHN0YXJ0KSkK
+ICAgIGFwcC5hZGRfaGFuZGxlcihDb21tYW5kSGFuZGxlcigncHJpdmFjeScsIHByaXZhY3kpKQog
+ICAgYXBwLmFkZF9oYW5kbGVyKENvbW1hbmRIYW5kbGVyKFsncGVuZGluZycsJ2NvbnRhY3RzJywn
+YmxhY2tsaXN0Jywnc3RhdHMnLCdzZXR0aW5ncycsJ3BhdXNlJywndW5iYW4nXSwgYWRtaW5fY29t
+bWFuZCkpCiAgICBhcHAuYWRkX2hhbmRsZXIoQ2FsbGJhY2tRdWVyeUhhbmRsZXIoY2FsbGJhY2sp
+KQogICAgYXBwLmFkZF9oYW5kbGVyKE1lc3NhZ2VIYW5kbGVyKGZpbHRlcnMuQUxMICYgfmZpbHRl
+cnMuQ09NTUFORCwgaW5jb21pbmcpKQogICAgYXBwLnJ1bl9wb2xsaW5nKGFsbG93ZWRfdXBkYXRl
+cz1bJ21lc3NhZ2UnLCdjYWxsYmFja19xdWVyeSddKQoKCmlmIF9fbmFtZV9fPT0nX19tYWluX18n
+OgogICAgbWFpbigpCg==
+CASAMAG_FILE
+base64 -d > "$TARGET/requirements.txt" <<'CASAMAG_FILE'
+cHl0aG9uLXRlbGVncmFtLWJvdD49MjEuNiw8MjIK
+CASAMAG_FILE
+base64 -d > "$TARGET/README.md" <<'CASAMAG_FILE'
+IyBjYXNhbWFnIOWPjOWQkeengeS/oeacuuWZqOS6ugoK54us56uLIFB5dGhvbiAzLjkr44CBcHl0
+aG9uLXRlbGVncmFtLWJvdCAyMS5444CBU1FMaXRl77yb566h55CG5ZGYIFRlbGVncmFtIOaVsOWt
+lyBJRCDpgJrov4flv4XloavnmoQgYENBU0FNQUdfQURNSU5fSURgIOeOr+Wig+WPmOmHj+mFjee9
+ru+8jOS4jeiuvum7mOiupOWAvOOAguS7heengeiBiu+8m+a2iOaBr+S9v+eUqCBUZWxlZ3JhbSBj
+b3B5IOS8oOmAku+8jOeuoeeQhuWRmOWQkeeUqOaIt+WbnuWkjeaXtuS4jeWxleekuueuoeeQhuWR
+mOi6q+S7veOAggoKIyMg6YWN572u5LiO5bCG5p2l6YOo572y77yI5LuF5L6b5pON5L2c5ZGY5Y+C
+6ICD77yM5pys5qyh5pyq6YOo572y77yJCgrlsIbnqIvluo/mlL7liLDkuJPnlKjnm67lvZXvvIzl
+ubbku6Xni6znq4vkvY7mnYPpmZDnlKjmiLfov5DooYzjgILlronoo4UgcmVxdWlyZW1lbnRzIOS4
+reWjsOaYjueahOS+nei1lu+8iOWuieijheS8muiBlOe9ke+8jOW6lOeUseaTjeS9nOWRmOWcqOiO
+t+aOiOadg+eahOeOr+Wig+aJp+ihjO+8ieOAguezu+e7n+mhu+aciSBgQXNpYS9TaGFuZ2hhaWAg
+5pe25Yy65pWw5o2u44CC6K6+572u5b+F5aGr55qEIGBDQVNBTUFHX0FETUlOX0lEYO+8iOWPquaO
+peWPlyBBU0NJSSDljYHov5vliLbmraPmlbTmlbDvvInlj4ogYENBU0FNQUdfQk9UX1RPS0VOYO+8
+jOW5tuaMiemcgOiuvue9riBgREVFUFNFRUtfQVBJX0tFWWDvvJvlj6/pgIkgYERFRVBTRUVLX01P
+REVMYO+8iOm7mOiupCBgZGVlcHNlZWstZmxhc2hg77yJ5Y+KIGBDQVNBTUFHX0RCYO+8iOm7mOiu
+pCBgL3Zhci9saWIvY2FzYW1hZy9jYXNhbWFnLnNxbGl0ZTNg77yJ44CC566h55CG5ZGYIElEIOaX
+oOaViOaIlue8uuWkseaXtuWQr+WKqOWksei0peOAguS7pOeJjOOAgUFQSSBrZXkg5LiN5YaZ5YWl
+5Luj56CB5oiW5pel5b+X44CC57y65bCRIEFJIGtleSDml7bpppbmnaHov5vlhaXlvoXlrqHjgILo
+i6XmiYvliqjov5DooYzvvIzpobvkv53or4HmlbDmja7lupPnm67lvZXlj6/lhpnvvIzmiJbmmL7l
+vI/mjIflrprnqIvluo/nm67lvZXku6XlpJbnmoTmlbDmja7lupPnu53lr7not6/lvoTvvJoKCmBg
+YHNoCnB5dGhvbjMgYm90LnB5CmBgYAoKYGNhc2FtYWcuc2VydmljZS5leGFtcGxlYCDkvb/nlKjm
+l6DnmbvlvZUgc2hlbGwg55qEIGBjYXNhbWFnYCDns7vnu5/nlKjmiLflkoznu4TvvJpgL29wdC9j
+YXNhbWFnYCDkuLogcm9vdCDnrqHnkIbnmoTlj6ror7vnqIvluo/lj4romZrmi5/njq/looPvvIxg
+L2V0Yy9jYXNhbWFnL2JvdC5lbnZgIOS4uiBgcm9vdDpyb290YOOAgWAwNjAwYCDnmoQgc3lzdGVt
+ZCDnjq/looPmlofku7bvvIxgL3Zhci9saWIvY2FzYW1hZ2Ag5Li6IGBjYXNhbWFnOmNhc2FtYWdg
+44CBYDA3MDBgIOeahOengeacieaVsOaNruebruW9le+8jOi+k+WHuuaOpeWFpSBqb3VybmFs44CC
+6YWN572u5paH5Lu255SxIHN5c3RlbWQg566h55CG6L+b56iL6K+75Y+W77yM5LiN6KaB5rGC5pyN
+5Yqh6LSm5oi36K+75Y+W44CCYGJvdC5lbnYuZXhhbXBsZWAg5piv5peg5Yet5o2u5qih5p2/77yb
+5LiN6KaB5o+Q5Lqk5aGr5YaZ5ZCO55qE6YWN572u44CC55Sx5pON5L2c5ZGY6Ieq6KGM5a6h5qC4
+44CB5a6J6KOF5bm25ZCv5Yqo5pyN5Yqh77yb5pys5Lqk5LuY5pyq5omn6KGM6L+Z5Lqb5pON5L2c
+44CCCgojIyDkvb/nlKgKCueUqOaItyBgL3N0YXJ0YCDpqozor4HlkI7nlZnoqIDvvIxgL3ByaXZh
+Y3lgIOafpeeci+makOengeaPkOekuuOAgummluadoeS7heWFgeiuuCA1MDAg5a2X5YaF5paH5a2X
+77yb6KeE5YiZ5oum5oiq6ZO+5o6l44CB5o6o5bm/44CB5bim6ZO+5o6l5a6e5L2T5ZKM6L2s5Y+R
+77yM6YeN5aSN5oiW6LaF6L+HIDEwIOWIhumSnyAzIOadoei/m+WFpeW+heWuoeOAgummluadoeWP
+r+aMiemCrueuseOAgeaVsOWtl+WPt+eggeOAgUDotKblj7flkozluLjop4Hpk77mjqXop4TliJnm
+m7/mjaLlkI7lj5HpgIHnu5kgRGVlcFNlZWsg5YiG57G777yb5YiG57G75bm26Z2e5oyH5Luk5omn
+6KGM44CC5a+55LqOIGBkZWVwc2Vlay1mbGFzaGAg5LiOIGBkZWVwc2Vlay12NC1wcm9g77yM6K+3
+5rGC5pi+5byP56aB55So5oCd6ICD77yM5YiG57G76L6T5Ye65LiK6ZmQ5Li6IDggdG9rZW5z44CC
+6KeE5YiZ6ISx5pWP5peg5rOV6K+G5Yir5omA5pyJ5aeT5ZCN44CB5Zyw5Z2A5ZKM5YW25LuW5pWP
+5oSf6LWE5paZ77yM6K+355So5oi35LiN6KaB5Y+R6YCB5pWP5oSf5L+h5oGv77ybRGVlcFNlZWsg
+55qE5a6e6ZmF5aSE55CG5LiO55WZ5a2Y5Y+X5YW25pS/562W57qm5p2f44CC5q+P5pel5LiK5rW3
+5pe26Ze0IDQ0NCDmrKHvvIzosIPnlKjliY3ljp/lrZDorqHmlbDvvJvotoXml7bjgIHplJnor6/j
+gIHkuI3lrZjlnKgga2V544CB6aKd5bqm55So5bC95oiW56aB55SoIEFJIOaXtuW+heWuoe+8jOS4
+jemHjeivleOAguinhOWImeWPiiBBSSDlj6/og73or6/liKTvvIzor7fkurrlt6XlpI3moLjjgIIK
+CueuoeeQhuWRmCBgL3N0YXJ0YCDmmL7npLroj5zljZXvvJtgL3BlbmRpbmdgIOafpeeci+acgOWk
+miA1MCDmnaHlvoXlrqHmiJbpmpTnprvorrDlvZXvvIzkvb/nlKjmjInpkq7lhYHorrjjgIHmi4np
+u5HjgIHlv73nlaUgMjQg5bCP5pe244CB5p+l55yL55So5oi3IElEIOWSjOeKtuaAge+8jOS5n+WP
+r+ebtOaOpeWbnuWkjeiusOW9leS7peWFgeiuuOW5tuWPkemAgeWbnuWkjeOAgmAvY29udGFjdHNg
+44CBYC9ibGFja2xpc3RgIOWQhOaYvuekuuacgOWkmiAxMDAg5LiqIElE77ybYC91bmJhbiDmlbDl
+rZdJRGAg6Kej6Zmk5ouJ6buR77ybYC9zdGF0c2Ag5p+l55yL57uf6K6h77ybYC9zZXR0aW5ncyBh
+aWAg5YiH5o2iIEFJ77yM5YWz6Zet5pe26aaW5qyh55WZ6KiA5b6F5a6h77ybYC9wYXVzZWAg5YiH
+5o2i5pqC5YGc44CC5q2j5bi45ZKM5Y+v55aR6aaW5p2h5ZCI6K6h5pyA5aSa5q+PIDEwIOWIhumS
+n+iHquWKqOmAmuefpSA1IOadoe+8jOi2heWHuumdmem7mOW+heWuoe+8m+W5v+WRiuWPqumalOem
+u++8jOS4jeiHquWKqOmAmuefpeOAguWFgeiuuOWQjueahOa2iOaBr+avj+eUqOaIt+avj+WIhumS
+n+acgOWkmiAxMCDmnaHvvIzotoXpop3pnZnpu5jvvJvmi4npu5HpnZnpu5jjgILlv73nlaXmnJ/n
+u5PmnZ/lkI7nlKjmiLflj6/ph43mlrDnlZnoqIDjgIIKCuacrOWcsOW+heWuoS/pmpTnprvmraPm
+loflj4rpmZDmtYHorrDlvZXlnKjov5DooYzmnJ/pl7TlrprmnJ/liKDpmaTvvIjmr4/liIbpkp/m
+uIXnkIbvvIzlj6/og73lu7blkI7kuI3otrPnuqbkuIDliIbpkp/vvJvov5vnqIvlgZzmnLrmnJ/p
+l7Tml6Dms5XmuIXnkIbvvIzlkK/liqjml7bnq4vljbPmuIXnkIbvvInjgILnlKjmiLfnirbmgIHj
+gIHlm57lpI3mmKDlsITjgIHorr7nva7msLjkuYXkv53nlZnvvJtTUUxpdGUg5paH5Lu25Y+X5pys
+5py66K6/6Zeu5p2D6ZmQ5Y+K5aSH5Lu9562W55Wl5L+d5oqk44CCVGVsZWdyYW0g5bey5Y+R6YCB
+55qE5raI5oGv44CB566h55CG5ZGY6K6+5aSH5ZKM56ys5LiJ5pa557O757uf55qE5pWw5o2u5LiN
+5Y+X5pys5Zyw5riF55CG5o6n5Yi244CC5riF55CG5YmN57O757uf5pe26Ze05bqU5YeG56Gu77yb
+5Y+Y5pu05pWw5o2u5bqT5YmN5bqU55Sx5pON5L2c5ZGY5aal5ZaE5aSH5Lu944CCCgojIyDml6cg
+Qm94IOeJiOacrOi/geenu+azqOaEjwoKYC4uL2Nhc2FtYWctaW5zdGFsbC5zaGAg5piv5Y2V5paH
+5Lu25Lqk5LqS5a6J6KOF5YCZ6YCJ77yM55SxIGAuLi9nZW5lcmF0ZS1pbnN0YWxsZXIucHlgIOS7
+juW9k+WJjSBhcHAvIOeUn+aIkO+8m+WPquWcqOaOiOadg+eOr+Wig+eUseaTjeS9nOWRmOWuoemY
+heWQjuS9v+eUqOOAguWbuuWumuS9v+eUqCBgL29wdC9jYXNhbWFnYOOAgWAvZXRjL2Nhc2FtYWdg
+44CBYC92YXIvbGliL2Nhc2FtYWdg44CB57O757uf55So5oi35Y+K57uEIGBjYXNhbWFnYCDlkowg
+YC9ldGMvc3lzdGVtZC9zeXN0ZW0vY2FzYW1hZy5zZXJ2aWNlYO+8m+S7u+S4gOi3r+W+hOOAgei0
+puaIt+aIlue7hOWGsueqgeaXtuaLkue7neimhuebluOAgumAieaLqeS7heino+WMheaXtuWPquWI
+m+W7uueoi+W6j+ebruW9le+8jOS4jeWIm+W7uui0puaIt+OAgeiZmuaLn+eOr+Wig+OAgemFjee9
+ruaIluezu+e7n+acjeWKoeOAgumAieaLqeWujOaVtOWuieijheWwhuWIm+W7uueLrOeri+eUqOaI
+t+OAgeaVsOaNruebruW9leOAgeiZmuaLn+eOr+Wig+OAgemFjee9ruWSjOacjeWKoeWNleWFg++8
+jOW5tioq6IGU572RKirlronoo4Xkvp3otZbvvIzkvYbkuI3kvJrlkK/nlKjjgIHlkK/liqjmiJbp
+h43lkK/mnI3liqHjgIIKCuWujOaVtOWuieijheaXtuWPr+mAieaLqeS/neeVmeaXoOWHreaNruao
+oeadv++8jOS5i+WQjueUsSByb290IOWuieWFqOWhq+WGme+8m+S5n+WPr+mAieaLqeS6pOS6kuWh
+q+WGme+8jHRva2VuIOWSjCBrZXkg6Z2Z6buY6L6T5YWl44CB5LiN5Zue5pi+77yM566h55CG5ZGY
+IElEIOWSjOaooeWei+WPr+mFjee9ruOAguWuieijheWZqOS7heaOpeWPlyBBU0NJSSDmlbDlrZfn
+rqHnkIblkZggSUTjgIFUZWxlZ3JhbSB0b2tlbiDnmoTmlbDlrZflhpLlj7flj4rlrZfmr43mlbDl
+rZfkuIvliJLnur/ov57lrZfnrKbmoLzlvI/jgIHku4XlrZfmr43mlbDlrZfkuIvliJLnur/ov57l
+rZfnrKbnmoQgQVBJIGtlee+8jOS7peWPiuS7heWtl+avjeaVsOWtl+OAgeeCueOAgeaWnOe6v+OA
+geS4i+WIkue6v+aIlui/nuWtl+espueahOaooeWei+WQje+8m+mdnuazlei+k+WFpeWcqOWGmeaW
+h+S7tuWJjee7iOatouOAguS6pOS6kuWhq+WGmeaXtueuoeeQhuWRmCBJRCDlkowgdG9rZW4g5b+F
+5aGr77yb5aaC6YCJ5oup56m65qih5p2/5qih5byP77yM6aG755SxIHJvb3Qg5ZCO57ut5aGr5YaZ
+5omN6IO95ZCv5Yqo5pyN5Yqh44CC5LiN6KaB5byA5ZCvIHNoZWxsIOi3n+i4quOAgeiusOW9lee7
+iOerr+aIluaPkOS6pOecn+WunumFjee9ruOAguWksei0peWQjuS/neeVmeW3suWIm+W7uueahOeb
+ruW9leOAgei0puaIt+aIluWNleWFg+S7peS+v+ajgOafpe+8jOS4jeiHquWKqOa4heeQhuaIluim
+huebluOAguS4jeimgeebtOaOpei/kOihjOWcqOacquiOt+aOiOadg+eahOeOr+Wig+OAggoK5pen
+54mI5ZKM5paw54mI55qEIHRva2VuIOWPmOmHj+WQjeWPiueuoeeQhuWRmOinhOWImeS4jeWQjO+8
+jOeKtuaAgeWSjCBTUUxpdGUg57uT5p6E5Lmf5LiN5YW85a6577yb5LiN6KaB5aSN5Yi25pen5pWw
+5o2u5bqT5oiW55uy55uu6L+B56e75pen5Yet5o2u44CC5Lq65bel5YiG5Yir6YWN572u5paw5py6
+5Zmo5Lq65Yet5o2u5LiO5paw56m65pWw5o2u5bqT77yM56Gu6K6k55So5oi36aqM6K+B44CB55m9
+5ZCN5Y2V5ZKM5Zue5aSN5pig5bCE6ZyA6KaB6YeN5paw5bu656uL77yM5bm25Yi25a6a6YCa55+l
+5LiO5Zue6YCA5pa55qGI44CC5ZCM5LiAIGJvdCB0b2tlbiDkuI3og73lkIzml7bnlLHml6fniYjl
+kozmlrDniYjova7or6LvvJvliIfmjaLliY3nlLHmk43kvZzlkZjlhYjlgZzmraLml6fova7or6Lv
+vIzlho3lkK/liqjmlrDniYjvvIznoa7orqTljZXlrp7kvovjgILmjaLnlKjkuI3lkIwgdG9rZW4g
+5pe25Lmf5LiN5b6X5pyq57uP5om55YeG5ZCM5pe25byA6LeR44CC5pen5pyN5Yqh5LiO5pWw5o2u
+5L+d55WZ77yM5pen54mI5Zue6YCA5pe25YWI5YGc5q2i5paw6L2u6K+i44CC5LiN6KaB6YCa6L+H
+5pen5a6J6KOF6ISa5pys6KaG55uW5paw6Lev5b6E44CCCgojIyDnprvnur/pqozor4EKCuWcqOac
+rOebruW9lei/kOihjO+8mgoKYGBgc2gKUFlUSE9ORE9OVFdSSVRFQllURUNPREU9MSBuaWNlIC1u
+IDE5IHB5dGhvbjMgLW0gdW5pdHRlc3QgLXYgdGVzdF9ib3QgdGVzdF9pbnN0YWxsZXIKYGBgCgrm
+tYvor5Xkvb/nlKjkuLTml7YgU1FMaXRl44CB5qih5oufIFRlbGVncmFtIOWSjCBEZWVwU2Vla++8
+jOS4jemcgOimgeWuieijhSBUZWxlZ3JhbSDljIXmiJbogZTnvZHvvJvlubbkuI3mm7/ku6PnnJ/l
+rp4gVGVsZWdyYW0gU0RL44CB57O757uf5pyN5Yqh5Y+K56ys5LiJ5pa55o6l5Y+j55qE6ZuG5oiQ
+5rWL6K+V44CCCg==
+CASAMAG_FILE
+base64 -d > "$TARGET/casamag.service.example" <<'CASAMAG_FILE'
+W1VuaXRdCkRlc2NyaXB0aW9uPWNhc2FtYWcgcHJpdmF0ZSBtZXNzYWdpbmcgYm90CkFmdGVyPW5l
+dHdvcmstb25saW5lLnRhcmdldApXYW50cz1uZXR3b3JrLW9ubGluZS50YXJnZXQKCltTZXJ2aWNl
+XQpUeXBlPXNpbXBsZQpVc2VyPWNhc2FtYWcKR3JvdXA9Y2FzYW1hZwpXb3JraW5nRGlyZWN0b3J5
+PS92YXIvbGliL2Nhc2FtYWcKRW52aXJvbm1lbnRGaWxlPS9ldGMvY2FzYW1hZy9ib3QuZW52CkVu
+dmlyb25tZW50PUNBU0FNQUdfREI9L3Zhci9saWIvY2FzYW1hZy9jYXNhbWFnLnNxbGl0ZTMKRXhl
+Y1N0YXJ0PS9vcHQvY2FzYW1hZy8udmVudi9iaW4vcHl0aG9uIC9vcHQvY2FzYW1hZy9ib3QucHkK
+UmVzdGFydD1vbi1mYWlsdXJlClVNYXNrPTAwNzcKU3RhbmRhcmRPdXRwdXQ9am91cm5hbApTdGFu
+ZGFyZEVycm9yPWpvdXJuYWwKTm9OZXdQcml2aWxlZ2VzPXRydWUKUHJpdmF0ZVRtcD10cnVlClBy
+b3RlY3RTeXN0ZW09c3RyaWN0ClJlYWRXcml0ZVBhdGhzPS92YXIvbGliL2Nhc2FtYWcKCltJbnN0
+YWxsXQpXYW50ZWRCeT1tdWx0aS11c2VyLnRhcmdldAo=
+CASAMAG_FILE
+base64 -d > "$TARGET/bot.env.example" <<'CASAMAG_FILE'
+Q0FTQU1BR19BRE1JTl9JRD0KQ0FTQU1BR19CT1RfVE9LRU49CkRFRVBTRUVLX0FQSV9LRVk9CkRF
+RVBTRUVLX01PREVMPWRlZXBzZWVrLWZsYXNoCg==
+CASAMAG_FILE
+chmod 644 "$TARGET/bot.py" "$TARGET/requirements.txt" "$TARGET/README.md" "$TARGET/casamag.service.example" "$TARGET/bot.env.example"
+if [ "$FULL" -eq 1 ]; then
+    groupadd --system casamag
+    useradd --system --gid casamag --home-dir "$DATA" --no-create-home --shell /usr/sbin/nologin casamag
+    mkdir -m 700 -- "$CONFIG"
+    mkdir -m 700 -- "$DATA"
+    chown casamag:casamag "$DATA"
+    umask 022
+    python3 -m venv "$TARGET/.venv"
+    PIP_DISABLE_PIP_VERSION_CHECK=1 "$TARGET/.venv/bin/pip" install -r "$TARGET/requirements.txt"
+    umask 077
+    chown -R root:root "$TARGET"
+    chmod -R go-w "$TARGET"
+    set -o noclobber
+    if [ "$INTERACTIVE" -eq 1 ]; then
+        printf 'CASAMAG_ADMIN_ID=%s\nCASAMAG_BOT_TOKEN=%s\nDEEPSEEK_API_KEY=%s\nDEEPSEEK_MODEL=%s\n' "$admin" "$bot_token" "$api_key" "$model" > "$CONFIG/bot.env"
+        unset admin bot_token api_key model
+    else
+        cat "$TARGET/bot.env.example" > "$CONFIG/bot.env"
+    fi
+    chmod 600 "$CONFIG/bot.env"
+    chown root:root "$CONFIG/bot.env"
+    cat "$TARGET/casamag.service.example" > "$UNIT"
+    set +o noclobber
+    chmod 644 "$UNIT"
+    echo '独立账户、配置模板和服务单元已安装。'
 else
-    echo "❌ 提示：服务启动异常，请检查 Token。日志查询：sudo journalctl -u bot.service -n 30"
+    echo '仅解包完成；未创建账户、虚拟环境、配置或系统服务。'
 fi
+echo '未启用、启动或重启任何服务；请审核后由操作员决定切换。'
